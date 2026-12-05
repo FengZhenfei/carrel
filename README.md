@@ -23,7 +23,7 @@ Code and Codex to the retrieval service.
 
 ## Features
 
-Carrel 0.4.4 improves PDF and table chunking, image descriptions and index recovery, and ships MinerU 3.4.5 with CJK font checks. [Changes and upgrade steps](docs/releases/0.4.4.md)
+Carrel 0.5.0 lets you build a candidate graph, test queries against it, and publish the reviewed version. It also improves source evidence in parsing and search. [Changes and upgrade steps](docs/releases/0.5.0.md)
 
 - **Document parsing:** PDF, Word, PowerPoint, spreadsheets, images, HTML,
   Markdown, notebooks, source code, and workflow files, with processing suited
