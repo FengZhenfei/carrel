@@ -30,6 +30,7 @@
 """
 from __future__ import annotations
 
+import copy
 import fnmatch
 import hashlib
 import json
@@ -42,6 +43,9 @@ from typing import Any, Iterable
 from .extract import entity_key, normalize_name
 
 DOC_STATUSES = ("current", "superseded", "archived")
+# The file's sections and the keys each one takes (None: the section's own keys are not checked)
+SECTIONS = {"kb": None, "entities": ("merge", "separate", "aliases", "types", "reject"), "relations": ("reject",),
+            "facts": ("reject",), "documents": None, "records": None}
 MAX_BYTES = 1024 * 1024
 ORPHANED_DIR = "orphaned"
 
@@ -209,6 +213,14 @@ def parse_corrections(doc: Any) -> dict[str, Any]:
             out["records"].append(dict(record))
         except ValueError as exc:
             out["errors"].append(str(exc))
+    # A section or key the file format does not have is an error: a misspelled one (`entity:`, `rejects:`) used to
+    # be read as no rules at all, and the rules under it were silently not applied (C8(b)).
+    for key in doc:
+        if key not in SECTIONS:
+            out["errors"].append(f"unknown section {key!r}")
+    for section, keys in SECTIONS.items():
+        if keys and isinstance(doc.get(section), dict):
+            out["errors"].extend(f"unknown key {section}.{k!r}" for k in doc[section] if k not in keys)
     # Validate containers before iterating. A legal YAML scalar is not a rule list.
     doc = dict(doc)
     for section in ("entities", "relations", "facts"):
@@ -327,6 +339,10 @@ def parse_corrections(doc: Any) -> dict[str, Any]:
             **dates,
             "note": str(item.get("note") or "").strip()[:300],
         })
+    # document.status records (governance foundation, item 6) come first: a decision made through the corrections API
+    # names one document by its path and stands before the file's own rules, the newest first
+    from .governance import record_documents
+    out["documents"] = record_documents(out["records"], out["identity"]) + out["documents"]
     return out
 
 
@@ -371,16 +387,19 @@ def _path_matches(pattern: str, rel_path: str) -> bool:
     rel = str(rel_path or "").lstrip("/")
     if not pat:
         return False
+    # The path as written first: "plan [final].pdf" names that file, though [ ] would read as a character class (C8(b))
+    if rel == pat or rel.startswith(pat.rstrip("/") + "/"):
+        return True
     if any(ch in pat for ch in "*?["):
         return fnmatch.fnmatchcase(rel, pat) or fnmatch.fnmatchcase(rel, pat.replace("**/", ""))
-    return rel == pat or rel.startswith(pat.rstrip("/") + "/")
+    return False
 
 
 def document_status(rel_path: str, corr: dict[str, Any] | None) -> dict[str, Any] | None:
     """一份文档的状态条目(更正文件里第一条匹配的);没写就 None(= 现行)。"""
     for item in (corr or {}).get("documents") or []:
-        if _path_matches(item["path"], rel_path):
-            return dict(item)
+        if (str(rel_path or "").lstrip("/") == item["path"]) if item.get("exact") else _path_matches(item["path"], rel_path):
+            return {k: v for k, v in item.items() if k != "exact"}
     return None
 
 
@@ -432,56 +451,15 @@ def _index(entities: list[dict[str, Any]]) -> dict[str, list[int]]:
 def apply_entity_corrections(entities: list[dict[str, Any]], relations: list[dict[str, Any]], corr: dict[str, Any], *,
                              known_types: Iterable[str] = (), upper_of: Any = None, path_of: Any = None,
                              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], set[frozenset[str]]]:
-    """删实体 → 指定类型 → 补别名 → 强制合并;返回 (实体, 关系, 计数, 禁止合并的键对)。禁止合并交给归并阶段守住。
-    upper_of / path_of:类型 → 上层类 / 类型链(改了类型要跟着改)。"""
+    """归并之前:强制合并、禁止合并(连同 entity.separate 记录);返回 (实体, 关系, 计数, 禁止合并的键对)。禁止合并交给
+    归并阶段守住。删实体、指定类型、补别名在归并之后套用(apply_entity_rules),和更正记录一样作用于合并后的实体:
+    在归并之前删掉的只是同名的那一部分,并进来的别的部分还在;改了一部分的类型,又会把本该一个的实体拆开(C8(b))。"""
     from .resolution import merge_entities
 
     stats = {"rejected_entities": 0, "retyped": 0, "aliases_added": 0, "forced_merges": 0, "unknown_names": [], "unknown_types": [], "ambiguous_names": []}
     if is_empty(corr):
         return entities, relations, stats, set()
     idx = _index(entities)
-    rejected = {entity_key(n) for n in corr.get("reject_entities") or [] if len(idx.get(entity_key(n), [])) == 1}
-    stats["ambiguous_names"].extend(n for n in corr.get("reject_entities") or [] if len(idx.get(entity_key(n), [])) > 1)
-    if rejected:
-        drop = {e["key"] for e in entities if entity_key(str(e.get("title") or "")) in rejected}
-        entities = [e for e in entities if e["key"] not in drop]
-        relations = [r for r in relations if r["source_key"] not in drop and r["target_key"] not in drop]
-        stats["rejected_entities"] = len(drop)
-    types = {str(t).casefold(): str(t) for t in known_types}
-    idx = _index(entities)
-    for name, etype in (corr.get("types") or {}).items():
-        canonical = types.get(str(etype).casefold())
-        if not canonical:
-            stats["unknown_types"].append(f"{name}: {etype}")
-            continue
-        hits = idx.get(entity_key(name)) or []
-        if len(hits) > 1:
-            stats["ambiguous_names"].append(name)
-            continue
-        if not hits:
-            stats["unknown_names"].append(name)
-        for i in hits:
-            e = entities[i]
-            e["type"] = canonical
-            if upper_of is not None:
-                e["upper"] = upper_of(canonical)
-            if path_of is not None:
-                e["type_path"] = path_of(canonical)
-            e["type_corrected"] = True
-            stats["retyped"] += 1
-    for name, aliases in (corr.get("aliases") or {}).items():
-        hits = idx.get(entity_key(name)) or []
-        if len(hits) > 1:
-            stats["ambiguous_names"].append(name)
-            continue
-        if not hits:
-            stats["unknown_names"].append(name)
-        for i in hits[:1]:
-            e = entities[i]
-            for a in aliases:
-                if a != e.get("title") and a not in (e.get("aliases") or []):
-                    e.setdefault("aliases", []).append(a)
-                    stats["aliases_added"] += 1
     pairs: list[tuple[int, int]] = []
     heads: dict[int, str] = {}
     for group in corr.get("merge") or []:
@@ -518,32 +496,104 @@ def apply_entity_corrections(entities: list[dict[str, Any]], relations: list[dic
         if ambiguous:
             stats["ambiguous_names"].extend(ambiguous)
             continue
+        stats["unknown_names"].extend(n for n in group if not idx.get(entity_key(n)))
         keys = [entities[i]["key"] for n in group for i in (idx.get(entity_key(n)) or [])[:1]]
         for a in range(len(keys)):
             for b in range(a + 1, len(keys)):
                 if keys[a] != keys[b]:
                     forbidden.add(frozenset((keys[a], keys[b])))
     stats["unknown_names"] = sorted(set(stats["unknown_names"]))[:50]
-    from .governance import apply_records
-    entities, relations, _, scoped_forbidden = apply_records(
-        entities, relations, [], corr, phase="entity", known_types=known_types, upper_of=upper_of, path_of=path_of)
-    forbidden |= scoped_forbidden
+    from .governance import separation_pairs
+    forbidden |= separation_pairs(entities, corr)
     stats["records"] = dict(corr.get("_outcomes") or {})
     return entities, relations, stats, forbidden
 
 
-def apply_relation_corrections(relations: list[dict[str, Any]], entities: list[dict[str, Any]], corr: dict[str, Any]
+def apply_entity_rules(entities: list[dict[str, Any]], relations: list[dict[str, Any]], corr: dict[str, Any], *,
+                       known_types: Iterable[str] = (), upper_of: Any = None, path_of: Any = None,
+                       ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """归并之后:删实体 → 指定类型 → 补别名,作用于合并后的实体(名字认标题和别名);返回 (实体, 关系, 计数)。
+    upper_of / path_of:类型 → 上层类 / 类型链(改了类型要跟着改)。"""
+    stats = {"rejected_entities": 0, "retyped": 0, "aliases_added": 0, "unknown_names": [], "unknown_types": [], "ambiguous_names": []}
+    if is_empty(corr):
+        return entities, relations, stats
+    idx = _index(entities)
+    # A name is matched on titles and aliases alike, as for the other rules: a name that was only an alias used to be
+    # found and then dropped nothing, and a name found nowhere was not reported (C8(b))
+    drop: set[str] = set()
+    for name in corr.get("reject_entities") or []:
+        hits = idx.get(entity_key(name)) or []
+        if len(hits) > 1:
+            stats["ambiguous_names"].append(name)
+        elif not hits:
+            stats["unknown_names"].append(name)
+        else:
+            drop.add(entities[hits[0]]["key"])
+    if drop:
+        # Their facts go too, as for a rejection record: the facts phase drops the facts of these subjects
+        corr.setdefault("_rejected_entities", []).extend(copy.deepcopy(e) for e in entities if e["key"] in drop)
+        entities = [e for e in entities if e["key"] not in drop]
+        relations = [r for r in relations if r["source_key"] not in drop and r["target_key"] not in drop]
+        stats["rejected_entities"] = len(drop)
+    types = {str(t).casefold(): str(t) for t in known_types}
+    idx = _index(entities)
+    for name, etype in (corr.get("types") or {}).items():
+        canonical = types.get(str(etype).casefold())
+        if not canonical:
+            stats["unknown_types"].append(f"{name}: {etype}")
+            continue
+        hits = idx.get(entity_key(name)) or []
+        if len(hits) > 1:
+            stats["ambiguous_names"].append(name)
+            continue
+        if not hits:
+            stats["unknown_names"].append(name)
+        from .governance import set_type
+        for i in hits:
+            set_type(entities[i], canonical, upper_of=upper_of, path_of=path_of)
+            stats["retyped"] += 1
+    for name, aliases in (corr.get("aliases") or {}).items():
+        hits = idx.get(entity_key(name)) or []
+        if len(hits) > 1:
+            stats["ambiguous_names"].append(name)
+            continue
+        if not hits:
+            stats["unknown_names"].append(name)
+        for i in hits[:1]:
+            e = entities[i]
+            for a in aliases:
+                if a != e.get("title") and a not in (e.get("aliases") or []):
+                    e.setdefault("aliases", []).append(a)
+                    stats["aliases_added"] += 1
+    stats["unknown_names"] = sorted(set(stats["unknown_names"]))[:50]
+    return entities, relations, stats
+
+
+def apply_relation_corrections(relations: list[dict[str, Any]], entities: list[dict[str, Any]], corr: dict[str, Any],
+                               *, allowed_ends: dict[str, Any] | None = None, read_back: bool = True
                                ) -> tuple[list[dict[str, Any]], int]:
-    """驳回的关系(两端按名字、谓词不写就不限)删掉;返回 (关系, 删掉的条数)。"""
+    """驳回的关系(两端按名字、谓词不写就不限)删掉;返回 (关系, 删掉的条数)。关系记录(驳回、调头、人已核)先套用,
+    allowed_ends 给调了头的关系重新核端点;read_back=False 时执行结果等调用方在成图上回读。"""
     rules = (corr or {}).get("reject_relations") or []
     from .governance import apply_records
     old_count = len(relations)
-    _, relations, _, _ = apply_records(entities, relations, [], corr, phase="relation")
+    _, relations, _, _ = apply_records(entities, relations, [], corr, phase="relation", allowed_ends=allowed_ends,
+                                       read_back=read_back)
+    # a reversed edge that joined one saying the same is not a rejection
+    old_count -= sum(1 for rid, e in (corr.get("_effects") or {}).items() if e.get("joined")
+                     and (corr.get("_outcomes") or {}).get(rid) in {"pending", "applied"})
     if not rules:
         return relations, old_count - len(relations)
     idx = _index(entities)
-    rules = [r for r in rules if len(idx.get(entity_key(r["source"]), [])) == 1
-             and len(idx.get(entity_key(r["target"]), [])) == 1]
+    usable = []
+    for r in rules:
+        counts = [len(idx.get(entity_key(r[end]), [])) for end in ("source", "target")]
+        if counts == [1, 1]:
+            usable.append(r)
+        else:          # an end found nowhere or on several entities: skipped, and said so (C8(b))
+            corr.setdefault("_skipped_rules", []).append(
+                {"section": "relations.reject", "rule": dict(r), "reason": "ambiguous" if max(counts) > 1 else "unknown"})
+    rules = usable
     names: dict[str, set[str]] = {}
     for e in entities:
         names[e["key"]] = {entity_key(str(e.get("title") or ""))} | {entity_key(str(a)) for a in (e.get("aliases") or [])}
@@ -574,7 +624,13 @@ def apply_fact_corrections(facts: list[dict[str, Any]], corr: dict[str, Any]) ->
     identities = {}
     for f in facts:
         identities.setdefault(entity_key(str(f.get("subject") or "")), set()).add(str(f.get("subject_key") or ""))
-    rules = [r for r in rules if len(identities.get(entity_key(r["subject"]), set())) <= 1]
+    usable = []
+    for r in rules:
+        if len(identities.get(entity_key(r["subject"]), set())) <= 1:
+            usable.append(r)
+        else:          # the name stands for several subjects: skipped, and said so (C8(b))
+            corr.setdefault("_skipped_rules", []).append({"section": "facts.reject", "rule": dict(r), "reason": "ambiguous"})
+    rules = usable
     out = []
     dropped = old_count - len(facts)
     for f in facts:

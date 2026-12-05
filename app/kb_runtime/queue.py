@@ -74,7 +74,7 @@ def enqueue(kind: str, payload: dict | None = None) -> int:
 
         if not re.fullmatch(r"[\w.-]+", str(payload.get("kb_id", ""))) or set(
             payload
-        ) - {"kb_id", "graph_version", "append", "force"}:
+        ) - {"kb_id", "graph_version", "append", "force", "candidate"}:
             raise ValueError("Invalid graph task")
         if payload.get("graph_version") is not None and not isinstance(
             payload["graph_version"], str
@@ -82,8 +82,8 @@ def enqueue(kind: str, payload: dict | None = None) -> int:
             raise ValueError("Invalid graph version")
         if any(
             key in payload and not isinstance(payload[key], bool)
-            for key in ("append", "force")
-        ):
+            for key in ("append", "force", "candidate")
+        ) or (payload.get("candidate") and payload.get("append")):
             raise ValueError("Invalid graph task flags")
     elif payload:
         raise ValueError("Periodic task takes no payload")
@@ -136,8 +136,11 @@ def owns_graph_build(request, build) -> bool:
     )
 
 
-def cancel_graph(kb_id):
-    """Cancel dispatch as well as the brief interval before the build writes its state row."""
+def cancel_graph(kb_id, settle=None):
+    """Cancel dispatch as well as the brief interval before the build writes its state row. Returns the payloads of
+    the requests cancelled (empty: none). settle(payloads), when given, runs under the queue's write lock before
+    anything is cancelled, so what a request carried (a candidate's request file) is settled first: when it raises,
+    nothing is cancelled and the requests stay as they were; no request can join meanwhile."""
     import signal
 
     with connect() as con:
@@ -148,6 +151,8 @@ def cancel_graph(kb_id):
             )
         )
         rows = [r for r in rows if json.loads(r["payload"])["kb_id"] == kb_id]
+        if settle is not None and rows:
+            settle([json.loads(row["payload"]) for row in rows])
         for row in rows:
             if row["pid"]:
                 try:
@@ -160,7 +165,7 @@ def cancel_graph(kb_id):
                 "UPDATE requests SET status='cancelled',finished=? WHERE id=?",
                 (time.time(), row["id"]),
             )
-    return bool(rows)
+    return [json.loads(row["payload"]) for row in rows]
 
 
 def timer_rows() -> list[dict]:

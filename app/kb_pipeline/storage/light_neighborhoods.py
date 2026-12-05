@@ -14,7 +14,7 @@ def neighborhoods(graph, sources, graph_versions, question, seeds, *, limit, per
     scope = scope or time_scope()
     deadline = time.monotonic() + timeout if timeout is not None else None
     graph_versions = {kb: gv for kb,gv in graph_versions.items() if gv and kb in sources and
-        (scope['mode'] != 'current' or not docstatus.graph_refresh_pending(graph.settings,sources[kb]))}
+        (scope['mode'] != 'current' or not docstatus.graph_refresh_pending(graph.settings,sources[kb],gv))}
     with ExitStack() as stack:
         readers = {kb:stack.enter_context(graph.reader(sources[kb],gv,
             timeout=max(0,deadline-time.monotonic()) if deadline is not None else None))
@@ -66,6 +66,7 @@ def neighborhoods(graph, sources, graph_versions, question, seeds, *, limit, per
                 found = reader.adjacent([eid],scope,traversable=True)
                 rel_rows[kb,eid] = dict(total=len(found),kinds=[r.get('type') for _,r,_,_ in found],top=[
                     dict(relation_id=r['id'],type=r.get('type'),outgoing=outgoing,directed=r.get('directed',False),weight=r.get('weight'),
+                         type_violation=bool(r.get('type_violation')),
                          other_id=n['id'],other_title=n.get('title'),other_type=n.get('type'),other_degree=n.get('degree'))
                     for _,r,n,outgoing in found[:per_entity * NEIGHBORHOOD_SCAN]])
                 facts[kb,eid] = reader.fact_count(eid,scope)

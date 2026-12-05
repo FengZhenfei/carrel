@@ -1535,7 +1535,7 @@ class ServiceNotReadyTests(unittest.TestCase):
         import httpx
         import openai
 
-        from kb_pipeline.parsers.errors import service_unreachable
+        from kb_pipeline.parsers.errors import ServiceUnreachable, service_unreachable
         from kb_pipeline.vision import vlm
 
         tried: list[str] = []
@@ -1550,8 +1550,10 @@ class ServiceNotReadyTests(unittest.TestCase):
 
         jobs = [(f"b{i}", Path(f"/x/{i}.png"), None, None) for i in range(30)]
         with mock.patch.object(vlm, "caption_image", refused), redirect_stdout(io.StringIO()):
-            with self.assertRaises(openai.APIConnectionError) as caught:
+            # the run stops with the kind only (the exception's own text could carry the service's answer)
+            with self.assertRaises(ServiceUnreachable) as caught:
                 vlm.caption_images_parallel(jobs, base_url="http://v", api_key="k", model_id="m", concurrency=2)
+        self.assertEqual(str(caught.exception), "picture model unreachable: APIConnectionError")
         self.assertTrue(service_unreachable(caught.exception))
         self.assertLessEqual(len(tried), 6)                         # the remaining images are no longer tried one by one
 

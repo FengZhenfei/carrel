@@ -22,6 +22,11 @@ from .extract import ExtractionResult, ExtractionSchema, entity_name_ok, normali
 from .units import Unit
 
 VERSION = "tables-v6"
+# How the rows of a table unit are read (parse_table_text). It keys the cache of the table route's own units only
+# (unit_cache): those are extracted by rule, so a change re-runs no model call. VERSION also goes into the extraction
+# fingerprint of the whole library, and changing it would extract every text unit of a library with tables again.
+# rows-v2: a summary block only where a chunk starts (C11); the cache kept the rows read before (Codex's review)
+ROWS_VERSION = "rows-v2"
 TABLE_SUFFIXES = (".xlsx", ".xls", ".csv", ".tsv")
 PROFILE_SAMPLE_ROWS = 8
 MIN_DATA_ROWS = 3
@@ -64,20 +69,59 @@ def _labelled(cells: list[str]) -> dict[str, str] | None:
     return dict(zip(_distinct(names), values))
 
 
+def _summary_count(line: str) -> bool:
+    """The Rows: line of a summary block (native_table.summary_block writes "Rows: <count>")."""
+    m = _PREFIX_RE.match(line.strip())
+    return bool(m and m.group(1) == "Rows" and re.fullmatch(r"\d+", m.group(2).strip()))
+
+
+_DOC_TYPE_LINE_RE = re.compile(r"[A-Z]{2,5}")
+
+
+def _summary_target(line: str) -> bool:
+    """The first line of a summary block: "Sheet: <name>", or the file type alone (CSV, XLSX) when there is no sheet
+    name (native_table.summary_block)."""
+    stripped = line.strip()
+    return stripped.startswith("Sheet:") or bool(_DOC_TYPE_LINE_RE.fullmatch(stripped))
+
+
 def parse_table_text(text: str) -> list[dict[str, Any]]:
     """单元正文 → 按出现顺序的表格段 [{sheet, header, rows: [{cells} 或 {labelled}]}]。
     一个单元可能由几个切片拼成,每个切片各带 SHEET / ROWS / HEADER 前缀;摘要片(Sheet / Rows / Columns)跳过。"""
     sections: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     summary = False
+    # A summary block is a chunk of its own (native_table.summary_block), and a unit joins its chunks with a blank
+    # line: the block's first line starts a chunk, or follows the title line the chunker puts at a chunk's start
+    # ("TITLE: setting summary"). A row inside a data chunk never does, the chunk starts with its SHEET / ROWS
+    # prefix. A sparse wide table written column by column had a row with only its Sheet cell filled ("Sheet: s0")
+    # and the next with only its Rows cell ("Rows: 12"): read as a summary, the two rows swallowed every row after
+    # them in their chunk (C11)
+    lines: list[str] = []
+    starts: list[bool] = []
+    blank = True
     for raw in str(text or "").splitlines():
-        line = raw.rstrip()
-        if not line.strip():
+        if not raw.strip():
+            blank = True
             continue
+        lines.append(raw.rstrip())
+        starts.append(blank)
+        blank = blank and raw.lstrip().startswith("TITLE:")
+    for i, line in enumerate(lines):
         m = _PREFIX_RE.match(line.strip())
         if m and m.group(1) in ("Title", "Columns") and not summary:
             # 摘要片以 Sheet: / Rows: 开头,Title: 与 Columns: 只跟在它们后面(native_table.summary_block)。不在摘要片里的
             # 「Title: … | Author: …」是按列名展开的一行数据,第一列恰好叫 Title:当成摘要会把这一行和它后面的行都吞掉
+            m = None
+        elif m and m.group(1) == "Rows" and not (_summary_count(line) and (cur is None or (i and starts[i - 1] and _summary_target(lines[i - 1])))):
+            # A summary block's Rows: line holds only the row count, right after the block's first line. "Rows: … | …"
+            # is a row written column by column whose first column is called Rows, and so is a lone "Rows: 12" inside
+            # a data block (the row's other cells empty); taken for a summary it swallowed itself and the rows after
+            # it (C11)
+            m = None
+        elif m and m.group(1) == "Sheet" and not (starts[i] and i + 1 < len(lines) and _summary_count(lines[i + 1])):
+            # A summary block's Sheet: line starts its chunk and is followed by its Rows: count; otherwise it is such
+            # a row whose first column is called Sheet
             m = None
         if m:
             tag, value = m.group(1), m.group(2)

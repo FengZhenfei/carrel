@@ -39,6 +39,8 @@
 | `GET` / `POST /api/llms`；`DELETE /api/llms/{name}` | 模型注册表（密钥只写不读） |
 | `POST /api/services/{key}/restart`、`restart_all`、`stop_all` | 对 `KB_CONSOLE_SERVICES` 列出的服务行做重启与停止 |
 
+在**系统设置 → LLM → 编辑**中可以修改显示名称。已有知识库继续使用原先选定的模型，Model ID 可单独设置。调用注册表 API 时，`GET /api/llms` 返回的 `name` 是稳定引用，`display_name` 是显示名称。改名保存时，将稳定引用放入 `original_name`，将新名称放入 `name`，随其余配置一起提交。新增模型时传 `original_name: null`。
+
 `POST /api/kbs/{kb_id}/graph_schema` 返回 202 和任务 ID，标签抽取在后台执行；同一路由的 `GET` 查询进度，`POST .../graph_schema/cancel` 携带 `task_id` 取消任务。`POST .../graph_schema/upload?adopt=true` 上传并选用 LinkML YAML，`GET .../graph_schema/{version_id}/linkml` 下载模式版本。
 
 删除图谱会清空标签模式和图谱产出，保留解析结果、RAG 索引和该库的更正规则；删除知识库同时清理其更正文件。状态备份包含更正规则 YAML。
@@ -154,6 +156,10 @@ systemctl --user start --no-block carrel-worker.service
 | Neo4j 投影需要恢复 | 先检查日志与备份；服务恢复可用后，可通过 `kb graph neo4j-import` 投影当前图版本 |
 
 恢复存储服务时，先保留状态库和相关运行数据，再重建索引或投影。
+
+关闭图谱时如果出现队列告警，关闭设置已保存。保持图谱关闭，等待原任务结束。若要主动重试，在队列恢复可写后，向控制台的 `PUT /api/kbs/{kb_id}/config` 再次提交 `{"graph_enabled":false}`（将 `{kb_id}` 替换为实际库编号）。响应中的 `warnings: []` 表示此次取消检查已完成。图谱关闭并刷新后，控制台的“保存配置”按钮会变灰。若在调度前重新开启图谱，原任务可能继续执行。
+
+如果关闭知识库和后台重试时，候选请求目录都处于只读状态，先恢复目录写权限。保持知识库关闭，从失败的请求中取出原库编号和候选版本，重试 `kb graph build --source <kb_id> --candidate --graph-version <original_version>`。库仍关闭时会出现 `unknown source '<kb_id>'; available:`。这条信息只说明该库当前未开启。请核对同次输出中还有 `[graph] candidate request withdrawn: <kb_id> <original_version>`，确认原请求已撤回后，再重新开启库并提交原更正编号。
 
 ## 开发与测试
 

@@ -37,9 +37,11 @@ GRAPH_PAYLOAD_INDEX_FIELDS = {
     "external_ids": models.PayloadSchemaType.KEYWORD,
     "source": models.PayloadSchemaType.KEYWORD,
     "target": models.PayloadSchemaType.KEYWORD,
-    # Structured-fact collection (recall.spec_seeds): exact lookup by symbol / property
+    # Structured-fact collection (recall.spec_seeds): exact lookup by symbol / property, and the facts of a named
+    # subject, taken by relevance
     "symbol": models.PayloadSchemaType.KEYWORD,
     "property": models.PayloadSchemaType.KEYWORD,
+    "subject": models.PayloadSchemaType.KEYWORD,
     # Noise-reduction flags (recall.seed_filter): entities found only on boilerplate pages and reference numbers
     # are not used as seeds
     "boilerplate": models.PayloadSchemaType.BOOL,

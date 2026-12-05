@@ -251,21 +251,80 @@ class SchemaSamplingTests(unittest.TestCase):
         parents = graph_schema.normalize_parent_types({"parent_types": {"Pin": "Interface", "ghost": "x"}}, ["pin"])
         self.assertEqual(parents, {"pin": "part"})     # 同义的父类名 interface → 上层类 part
 
-    def test_suggest_runs_the_six_calls(self) -> None:
+    def test_suggest_runs_the_eight_calls(self) -> None:
+        """Domain, language, persona, types, parents, predicates, and (B1: both must be answered) definitions and
+        the profile."""
         answers = ["Synthetic module specifications", "English", "You are an expert.",
                    '{"entity_types": ["sample module", "pin"]}',
                    '{"parent_types": {"sample module": "component", "pin": "interface"}}',
-                   '{"predicates": [{"name": "has_pin", "description": "d", "source_parents": ["component"], "target_parents": ["interface"]}]}']
+                   '{"predicates": [{"name": "has_pin", "description": "d", "source_parents": ["component"], "target_parents": ["interface"]}]}',
+                   '{"types": {"sample module": {"definition": "a module the specification describes", "scope": "global"},'
+                   ' "pin": {"definition": "a terminal of a module", "scope": "document"}}}',
+                   '{"axis": "version"}']
         client = _client(list(answers))
         out = graph_schema.suggest(client, ["sample text"])
         self.assertEqual(out["domain"], "Synthetic module specifications")
         model = out["model"]
         self.assertEqual([t["name"] for t in model["types"]], ["sample module", "pin"])
         self.assertEqual({t["name"]: t["is_a"] for t in model["types"]}, {"sample module": "part", "pin": "part"})
-        self.assertEqual([p["name"] for p in model["predicates"]], ["has_pin"])
+        self.assertEqual([p["name"] for p in model["predicates"] if not p.get("core")], ["has_pin"])   # built-ins aside
         self.assertEqual((model["predicates"][0]["source_parents"], model["predicates"][0]["target_parents"]), (["part"], ["part"]))
         self.assertNotIn("competency_questions", out)     # 能力问题 2026-09-06 撤掉
-        self.assertEqual(client.stats["calls"], 6)
+        self.assertEqual(client.stats["calls"], 8)
+        self.assertEqual(out["parent_mapping"], {"answered": True, "types": 2, "valid": 2, "fell_back": 0, "upper_entity": 0})
+
+    HEAD = ["Synthetic module specifications", "English", "You are an expert.", '{"entity_types": ["sample module", "pin", "vendor"]}']
+    PREDICATES = '{"predicates": [{"name": "has_pin", "description": "d", "source_parents": ["part"], "target_parents": ["part"]}]}'
+    DEFINITIONS = ('{"types": {"sample module": {"definition": "a module", "scope": "global"}, "pin": {"definition": "a terminal",'
+                   ' "scope": "document"}, "vendor": {"definition": "a company selling modules", "scope": "global"}}}')
+    PROFILE = '{"axis": "version"}'
+
+    def _parents(self, *replies: str):
+        from kb_pipeline.graph.llm import LLMCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = LLMCache(Path(tmp) / "c.sqlite")
+            client = _client([*self.HEAD, *replies, self.PREDICATES, self.DEFINITIONS, self.PROFILE], cache=cache)
+            out = graph_schema.suggest(client, ["sample text"], examples=False)
+            cached = [row[0] for row in cache._con.execute("SELECT response FROM responses")]
+            cache.close()
+        return {t["name"]: t["is_a"] for t in out["model"]["types"]}, out["parent_mapping"], cached
+
+    def test_parent_mapping_reply_is_checked_before_it_counts(self) -> None:
+        """C17(e): the parent-mapping call had no validation. A reply mapping nothing recognisable put every type under
+        entity and was cached as a success; it is now asked again (not cached), and only after the correction fails
+        too does the old fallback apply -- recorded, not passed off as an answer."""
+        ok = '{"parent_types": {"sample module": "component", "pin": "interface", "vendor": "organization"}}'
+        bad = "I would group these as hardware, mostly."
+        parents, record, cached = self._parents(bad, ok)
+        self.assertEqual(parents, {"sample module": "part", "pin": "part", "vendor": "agent"})
+        self.assertEqual(record, {"answered": True, "types": 3, "valid": 3, "fell_back": 0, "upper_entity": 0})
+        self.assertNotIn(bad, cached)
+        # a legal mapping to entity is an answer, on the first try
+        parents, record, _ = self._parents('{"parent_types": {"sample module": "entity", "pin": "entity", "vendor": "entity"}}')
+        self.assertEqual(set(parents.values()), {"entity"})
+        self.assertEqual(record, {"answered": True, "types": 3, "valid": 3, "fell_back": 0, "upper_entity": 3})
+        # partly valid: what is valid counts, the rest falls back as before, no second ask
+        parents, record, _ = self._parents('{"parent_types": {"pin": "interface", "ghost": "part", "vendor": "banana"}}')
+        self.assertEqual(parents, {"sample module": "entity", "pin": "part", "vendor": "entity"})
+        self.assertEqual(record, {"answered": True, "types": 3, "valid": 1, "fell_back": 2, "upper_entity": 2})
+        # unknown types only, or parents nobody knows: not an answer
+        self.assertFalse(graph_schema.parent_mapping_answered({"parent_types": {"ghost": "part"}}, ["pin"]))
+        self.assertFalse(graph_schema.parent_mapping_answered({"parent_types": {"pin": "banana"}}, ["pin"]))
+        self.assertFalse(graph_schema.parent_mapping_answered({"parent_types": {"widget": "widget"}}, ["widget"]))   # itself
+        self.assertFalse(graph_schema.parent_mapping_answered([], ["pin"]))
+        self.assertTrue(graph_schema.parent_mapping_answered({"pin": "sample module"}, ["pin", "sample module"]))
+        # still unusable after the correction: the existing fallback, and the induction goes on
+        parents, record, cached = self._parents(bad, bad, bad)
+        self.assertEqual(set(parents.values()), {"entity"})
+        self.assertEqual(record, {"answered": False, "types": 3, "valid": 0, "fell_back": 3, "upper_entity": 3})
+        # two entries for one type in different case: the last one counts, as in normalize_parent_types
+        self.assertEqual(graph_schema.recognised_parents({"parent_types": {"Pin": "part", "pin": "banana", "vendor": "agent"}},
+                                                         ["pin", "vendor"]), {"vendor"})
+        # a type tree: both types end under entity, though only one names it as its parent
+        parents, record, _ = self._parents('{"parent_types": {"sample module": "vendor", "vendor": "entity", "pin": "part"}}')
+        self.assertEqual(record, {"answered": True, "types": 3, "valid": 3, "fell_back": 0, "upper_entity": 2})
+        self.assertNotIn(bad, cached)
 
 
 class SamplingStratificationTests(unittest.TestCase):
@@ -571,7 +630,7 @@ class SchemaFeedbackTests(unittest.TestCase):
         self.assertIn("used by 60 edges", seen[5])
         self.assertIn("previous version of this schema described the corpus", seen[7])
         self.assertEqual(out["guard"], {"kept_predicates": [], "widened": []})
-        self.assertEqual({p["name"] for p in out["model"]["predicates"]}, {"requires_skill"})
+        self.assertEqual({p["name"] for p in out["model"]["predicates"] if not p.get("core")}, {"requires_skill"})
         ends = {p["name"]: p["target_parents"] for p in out["model"]["predicates"]}
         self.assertEqual(ends["requires_skill"], ["property"])        # 账里确认过的端点保住(standard 是本库的类型名)
         # 没有 prior:提示词里没有这些段,guard 为空
@@ -679,7 +738,7 @@ class SchemaFeedbackTests(unittest.TestCase):
                 cfg = discovery.get_config(con, "kb_x")
             self.assertEqual(cfg["graph_schema_active"], second["version_id"])
             self.assertNotEqual(second["version_id"], first["version_id"])
-            self.assertEqual([(p["name"], p["target_parents"]) for p in cfg["graph_predicates"]], [("requires_skill", ["property"])])
+            self.assertEqual([(p["name"], p["target_parents"]) for p in cfg["graph_predicates"] if not p.get("core")], [("requires_skill", ["property"])])
             # The account passes down with the version: the new version carries the previous one's account (marked
             # inherited_from), so merging can release pairs on the very first build
             inherited = cfg["graph_schema_versions"][0]["observed"]
@@ -831,48 +890,72 @@ class SchemaFeedbackTests(unittest.TestCase):
         # Console duplicate submissions now reuse the persisted task; the claim
         # still prevents a second worker (covered by test_schema_tasks).
 
-    def test_default_graph_llm_fallback(self) -> None:
-        from kb_pipeline.graph.build import DEFAULT_GRAPH_LLM, llm_ready, resolve_llm_specs
+    def test_no_slot_has_a_default_model(self) -> None:
+        """F22 (user decision 2026-11-26): an unset slot is "not selected", whatever the registry holds. The
+        default name of 2026-09-08 ("DeepSeek V4 Flash") and the lone-model rule of 2026-09-12 sent a knowledge
+        base's documents to a model nobody had chosen for it."""
+        from kb_pipeline import discovery
+        from kb_pipeline.graph import build as gb
 
-        with tempfile.TemporaryDirectory() as tmp:
-            settings, source = self._state(tmp, {"graph_enabled": True})
-            self.assertIn("selected", llm_ready(settings, source) or "")
-            with db.connect(settings.state_db) as con:
-                db.upsert_llm(con, name=DEFAULT_GRAPH_LLM, base_url="http://x/v1", api_key="k", model_id="deepseek-v4-flash")
-                con.commit()
-            specs = resolve_llm_specs(settings, source, ("extract", "summarize", "tune"))
-            self.assertEqual({s.name for s in specs.values()}, {DEFAULT_GRAPH_LLM})
-            self.assertIsNone(llm_ready(settings, source))
-            with db.connect(settings.state_db) as con:
-                db.upsert_llm(con, name="Other", base_url="http://x/v1", api_key="k", model_id="o")
-                from kb_pipeline import discovery
-                discovery.set_config(con, "kb_x", {"graph_llm": {"extract": "Other"}}); con.commit()
-            from kb_pipeline import discovery
-            source = discovery.build_source(Path(tmp), "库", {"graph_enabled": True, "graph_llm": {"extract": "Other"}}, kb_id="kb_x", collection="kb_x")
-            specs = resolve_llm_specs(settings, source, ("extract", "summarize"))
-            self.assertEqual((specs["extract"].name, specs["summarize"].name), ("Other", DEFAULT_GRAPH_LLM))   # a selected slot uses its selection, an unselected one uses the default
-
-    def test_a_lone_registered_model_is_the_default_for_every_slot(self) -> None:
-        """2026-09-12 the user kept only one model (not named DEFAULT_GRAPH_LLM): unselected slots use it rather than
-        requiring a per-KB selection; only once a second one is registered without a default name does it count as
-        unselected."""
-        from kb_pipeline.graph.build import default_graph_llm, llm_ready, resolve_llm_specs
-
+        self.assertFalse(hasattr(gb, "DEFAULT_GRAPH_LLM") or hasattr(gb, "default_graph_llm"))
         with tempfile.TemporaryDirectory() as tmp:
             settings, source = self._state(tmp, {"graph_enabled": True})
             with db.connect(settings.state_db) as con:
-                self.assertIsNone(default_graph_llm(con))
-                db.upsert_llm(con, name="DeepSeek Flash", base_url="https://api.deepseek.com", api_key="k", model_id="deepseek-flash")
+                db.upsert_llm(con, name="DeepSeek V4 Flash", base_url="http://x/v1", api_key="k", model_id="deepseek-v4-flash")
                 con.commit()
-                self.assertEqual(default_graph_llm(con), "DeepSeek Flash")
-            specs = resolve_llm_specs(settings, source, ("extract", "summarize", "tune"))
-            self.assertEqual({s.name for s in specs.values()}, {"DeepSeek Flash"})
-            self.assertIsNone(llm_ready(settings, source))
+            # the old default name, and the only model in the registry: still not selected
+            for step in ("extract", "summarize", "tune"):
+                with self.assertRaisesRegex(RuntimeError, "selected"):
+                    gb.resolve_llm_specs(settings, source, (step,))
+            self.assertIn("selected", gb.llm_ready(settings, source) or "")
+            config = {"graph_enabled": True, "graph_llm": {"extract": "DeepSeek V4 Flash"}}
             with db.connect(settings.state_db) as con:
-                db.upsert_llm(con, name="Second", base_url="http://x/v1", api_key="k", model_id="o")
+                discovery.set_config(con, "kb_x", config); con.commit()
+            source = discovery.build_source(Path(tmp), "库", config, kb_id="kb_x", collection="kb_x")
+            self.assertEqual(gb.resolve_llm_specs(settings, source, ("extract",))["extract"].name, "DeepSeek V4 Flash")
+            with self.assertRaisesRegex(RuntimeError, "Description summary model"):
+                gb.resolve_llm_specs(settings, source, ("extract", "summarize"))
+
+    def test_each_step_needs_only_the_models_it_uses(self) -> None:
+        """F22: the label button needs the label model only; a build with labels in effect needs extraction and
+        summaries; a build that has to extract labels first needs all three. The delete-and-rebuild order relies
+        on the second: with only the label model chosen, the timer leaves the knowledge base alone."""
+        from kb_pipeline import discovery
+        from kb_pipeline.graph import build as gb, schema_flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, source = self._state(tmp, {"graph_enabled": True})
+            with db.connect(settings.state_db) as con:
+                db.upsert_llm(con, name="A", base_url="http://x/v1", api_key="k", model_id="a")
+                db.upsert_llm(con, name="B", base_url="http://x/v1", api_key="k", model_id="b")
                 con.commit()
-                self.assertIsNone(default_graph_llm(con))
-            self.assertIn("selected", llm_ready(settings, source) or "")
+
+            def configure(config):
+                with db.connect(settings.state_db) as con:
+                    con.execute("UPDATE kb_sources SET config_json=? WHERE kb_id='kb_x'", (json.dumps(config),)); con.commit()
+                return discovery.build_source(Path(tmp), "库", config, kb_id="kb_x", collection="kb_x")
+
+            # blank knowledge base, only the label model chosen: the label button works, the build is not ready
+            src = configure({"graph_enabled": True, "graph_llm": {"tune": "A"}})
+            self.assertEqual(gb.tune_llm_spec(settings, src).name, "A")
+            self.assertEqual(gb.build_llm_steps(settings, src), ("extract", "summarize", "tune"))
+            self.assertIn("Entity extraction model", gb.llm_ready(settings, src) or "")
+            # blank knowledge base with extraction and summaries but no label model: the build would extract labels
+            src = configure({"graph_enabled": True, "graph_llm": {"extract": "A", "summarize": "B"}})
+            self.assertIn("Label extraction model", gb.llm_ready(settings, src) or "")
+            # labels in effect: extraction and summaries are enough
+            from _support import _schema_entry
+
+            entry = _schema_entry("v1", ["role"], origin="manual")
+            src = configure({"graph_enabled": True, "graph_llm": {"extract": "A", "summarize": "B"},
+                             "graph_schema_versions": [entry], "graph_schema_active": "v1"})
+            self.assertEqual(gb.build_llm_steps(settings, src), ("extract", "summarize"))
+            self.assertIsNone(gb.llm_ready(settings, src))
+            # a version in the ring that a build adopts (extracted, never saved) needs no extraction either
+            src = configure({"graph_enabled": True, "graph_llm": {"extract": "A", "summarize": "B"},
+                             "graph_schema_versions": [entry]})
+            self.assertFalse(schema_flow.needs_label_extraction(discovery.get_config(db.connect(settings.state_db), "kb_x")))
+            self.assertIsNone(gb.llm_ready(settings, src))
 
     def test_check_rebuild_resuggests_before_threshold_rebuild(self) -> None:
         import argparse
@@ -1117,7 +1200,8 @@ enums:
                 cfg = discovery.get_config(con, "kb_x")
             self.assertEqual(cfg["graph_schema_active"], "v1")                    # 没生效:要人选中保存
             entry = cfg["graph_schema_versions"][0]
-            self.assertEqual((entry["origin"], entry["prior_id"], entry["examples"]), ("upload", "v1", ""))
+            # the version in effect's examples go with it where they fit (here free text that names no label)
+            self.assertEqual((entry["origin"], entry["prior_id"], entry["examples"]), ("upload", "v1", "E"))
             self.assertEqual(entry["observed"]["inherited_from"], "v1")
             self.assertEqual(entry["upload"]["warnings"], out["warnings"][:50])
             adopted = schema_flow.register_uploaded_schema(settings, source, text, adopt=True)

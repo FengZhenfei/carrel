@@ -115,14 +115,18 @@ def restore_page_coordinates(blocks: list[ParsedBlock], segments: list[dict]) ->
             label_seg = segments[tile - 1]
             region["bbox"] = original_box(region.get("bbox"), label_seg)
             region["page"] = label_seg["page"]
-        for key in ("source_regions", "table_note_sources"):
+        for key in ("source_regions", "table_note_sources", "table_continuation_regions", "table_part_texts"):
             regions = []
             for region in block.metadata.get(key, []):
                 tile = region.get("page")
                 if not isinstance(tile, int) or not 1 <= tile <= len(segments):
                     raise NonRetryableParseError("segmented PDF source region has no valid source page")
                 region_seg = segments[tile - 1]
-                regions.append({**region, "bbox": original_box(region.get("bbox"), region_seg), "page": region_seg["page"]})
+                restored = {**region, "bbox": original_box(region.get("bbox"), region_seg), "page": region_seg["page"]}
+                if isinstance(region.get("notes"), list):
+                    # the places of the caption and the notes of a continuation stand on its tile as well
+                    restored["notes"] = [original_box(box, region_seg) for box in region["notes"]]
+                regions.append(restored)
             if regions:
                 block.metadata[key] = regions
         block.metadata["source_tile"] = {"tile": tile_no, **seg}

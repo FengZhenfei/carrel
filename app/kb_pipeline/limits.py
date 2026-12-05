@@ -221,6 +221,7 @@ def normalize_predicates(value: Any, *, limit: int | None = None) -> tuple[dict[
             # 没写就是多值。显式声明单值供建图统计有多个候选值的关系。
             "multivalued": multivalued is not False,
             "core": bool(item.get("core")),
+            **({"hard": True} if item.get("hard") is True or str(item.get("hard") or "").lower() == "true" else {}),
         })
         if limit is not None and len(out) >= limit:
             break
@@ -292,8 +293,23 @@ def normalize_type_definitions(value: Any, entity_types: Iterable[str] = ()) -> 
     return out
 
 
+# Between two corpus examples graph/schema.generate_examples writes a blank line and a row of hashes, and the next one
+# starts with "Example N:". Inside an example the hashes before "Output:" follow the text directly.
+_EXAMPLE_BOUNDARY_RE = re.compile(r"\n\n#{3,}\n(?=Example \d+:)")
+
+
 def normalize_examples(value: Any) -> str:
+    """Corpus few-shot examples, at most GRAPH_EXAMPLES_MAX_CHARS. Over the limit they are cut at the last example
+    boundary that fits, so the examples kept are whole (C10: the plain cut halved the last one, often in its
+    output). Blank lines and hash rows inside an example are not boundaries. Text with no boundary inside the limit --
+    free text, or a first example that alone is too long -- keeps the plain cut: there is no example syntax to cut it
+    by."""
     text = str(value or "").strip()
+    if len(text) <= GRAPH_EXAMPLES_MAX_CHARS:
+        return text
+    cuts = [m.start() for m in _EXAMPLE_BOUNDARY_RE.finditer(text) if m.start() <= GRAPH_EXAMPLES_MAX_CHARS]
+    if cuts:
+        return text[:cuts[-1]].strip()
     return text[:GRAPH_EXAMPLES_MAX_CHARS]
 
 

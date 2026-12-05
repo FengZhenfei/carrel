@@ -50,7 +50,8 @@ SPEC_FIELDS = ("id", "hint", "sources", "sources_active", "source_valid", "serie
                "when", "valid_from", "valid_until", "status", "observed", "superseded_by", "superseded_on", "doc_status", "source_kind",
                "series_key", "series_index", "conflict_group", "conditions", "conditions_text", "kinds", "quality",
                "confidence", "comparable", "fact_kind", "time_basis", "observed_at", "subject_origin", "quality_state", "flag_status", "extraction_evidence", "text", "note", "score", "rel_path", "section", "point_ids", "evidence",
-               "source_locator", "evidence_precision", "evidence_unit_ids", "subject_origin", "value_json", "period_text", "time_source")
+               "source_locator", "evidence_precision", "evidence_unit_ids", "subject_origin", "value_json", "period_text", "time_source",
+               "human_verified", "human_verified_unchecked")
 PAGE_FIELDS = ("id", "kind", "title", "score", "summary", "text", "text_truncated", "compiled", "compiled_day", "time_mode", "source_paths", "source_valid", "sources_active", "docs", "series", "point_ids")
 NEIGHBORHOOD_FIELDS = ("id", "title", "type", "named", "relations", "facts", "predicates", "neighbors")
 NEIGHBORHOOD_TIMEOUT = 5.0          # subject neighbourhoods are leads that come along: wait at most this long for a slow graph database, never hold the request up
@@ -267,10 +268,12 @@ def _graph_probe(settings: Settings, ss: SearchSettings, store: Any, kb_ids: lis
         return {kb: {"chunks": [], "skipped": BUDGET_SPENT} for kb in graph_kbs}
     pool = _pool(ss)
     scope = scope or {"mode": "current"}
+    pinned = scope.get("pinned_versions") or {}
     jobs = {kb: pool.submit(store.graph.query, settings.sources[kb], question, limit=ss.graph_k, hops=ss.graph_hops,
                             vector=vector, lexical_only=vector is None, timeout=timeout,
                             history=scope["mode"] == "history", as_of=scope["day"] if scope.get("as_of") else None,
-                            include_chunks=ss.graph_mode == "fused")
+                            include_chunks=ss.graph_mode == "fused",
+                            **({"graph_version": pinned[kb]} if kb in pinned else {}))
             for kb in graph_kbs}
     for kb, (ok, val) in _collect(jobs, time.time() + timeout).items():
         out[kb] = val if ok else {"chunks": [], "skipped": _err(val)}
@@ -792,7 +795,7 @@ def _recheck_source_status(settings: Settings, rows: list[dict[str, Any]], meta:
 
 def search(question: str, *, kbs: list[str] | None = None, top_k: int | None = None, hints: dict[str, Any] | None = None,
            with_context: bool = True, graph_readback: bool = True, explain: bool = False, image_bytes: bytes | None = None, history: bool = False,
-           as_of: str | None = None) -> dict[str, Any]:
+           as_of: str | None = None, graph_versions: dict[str, str] | None = None) -> dict[str, Any]:
     """history / as_of:时间口径(kb_pipeline.graph.currency.query_scope)。默认只用现行的:更正文件里标了被取代 / 归档 /
     过了有效期的文档不进结果,关系与事实只给现行的;as_of 回看某一天;history 全给,非现行的标出来。"""
     from kb_pipeline.graph.currency import query_scope
@@ -818,7 +821,13 @@ def search(question: str, *, kbs: list[str] | None = None, top_k: int | None = N
     degraded: list[str] = []
     entries = store.catalog(ttl=ss.catalog_ttl)
     by_id = {e["kb_id"]: e for e in entries}
-    scope = {**scope, "graph_versions": {kb: e["graph_version"] for kb, e in by_id.items() if e.get("graph_version")}}
+    # graph_versions: read these stored versions (candidates) instead of the live ones; the answer says which it read
+    pinned = readable_versions(settings, graph_versions)
+    for kb, version in pinned.items():
+        if kb in by_id:
+            by_id[kb] = {**by_id[kb], "graph_version": version, "has_graph": True}
+    scope = {**scope, "graph_versions": {kb: e["graph_version"] for kb, e in by_id.items() if e.get("graph_version")},
+             "pinned_versions": pinned}
     stale = next((e["degraded"] for e in entries if e.get("degraded")), None)
     if stale:
         degraded.append(f"catalog: {stale}")
@@ -1300,9 +1309,29 @@ def crop(kb_id: str, point_id: str, bbox: list[float], *, pad: int = 16,
     return images.crop_image(full, bbox, pad=pad)
 
 
+def readable_versions(settings: Settings, versions: dict[str, str] | None) -> dict[str, str]:
+    """Stored graph versions a request reads instead of the live ones (a candidate people check before it is
+    published, kb_pipeline.graph.candidates): each must be a finished build of that library."""
+    if not versions:
+        return {}
+    from kb_pipeline import db
+
+    out: dict[str, str] = {}
+    with db.connect(settings.state_db) as con:
+        for kb, version in versions.items():
+            if kb not in settings.sources:
+                raise KeyError(kb)
+            row = db.graph_build_by_version(con, settings.sources[kb].collection, str(version))
+            if row is None or str(row["status"]) != "done":
+                raise ValueError(f"{kb}: {version} is not a finished graph version")
+            out[kb] = str(version)
+    return out
+
+
 def graph_neighbors(kb_id: str, *, entity: str | None = None, entity_id: str | None = None, limit: int = 20,
                     types: list[str] | None = None, direction: str = "both", history: bool = False,
-                    as_of: str | None = None, expected_graph_version: str | None = None) -> dict[str, Any]:
+                    as_of: str | None = None, expected_graph_version: str | None = None,
+                    read_version: str | None = None) -> dict[str, Any]:
     """图谱邻域(agent 自己走图用):一个实体的一跳关系,带谓语、方向、权重、对端、时间与状态、证据切片;
     默认只给现行的关系(history / as_of 见 currency.query_scope);没开图谱的库按 404 报。"""
     from . import graphwalk
@@ -1312,8 +1341,10 @@ def graph_neighbors(kb_id: str, *, entity: str | None = None, entity_id: str | N
         raise KeyError(kb_id)
     if not entity and not entity_id:
         raise ValueError("entity or entity_id is required")
+    extra = {"read_version": readable_versions(settings, {kb_id: read_version})[kb_id]} if read_version else {}
     return store.graph.neighbors(settings.sources[kb_id], entity=entity, entity_id=entity_id, limit=limit, types=types, direction=direction,
-                               history=history, as_of=as_of, expected_graph_version=expected_graph_version, timeout=ss.channel_timeout)
+                               history=history, as_of=as_of, expected_graph_version=expected_graph_version, timeout=ss.channel_timeout,
+                               **extra)
 
 
 def graph_entities(kb_id: str, *, types: list[str] | None = None, uppers: list[str] | None = None, kind: str = "all",
@@ -1392,7 +1423,8 @@ FACT_FIELDS = tuple(f for f in SPEC_FIELDS if f not in ("sources", "score")) + (
 def graph_facts(kb_id: str, *, subject: str | None = None, subject_id: str | None = None, prop: str | None = None,
                 match: str = "auto", doc_id: str | None = None, rel_path: str | None = None, conflict_only: bool = False,
                 expected_graph_version: str | None = None, content_version: str | None = None,
-                history: bool = False, as_of: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+                history: bool = False, as_of: str | None = None, limit: int = 50, offset: int = 0,
+                read_version: str | None = None) -> dict[str, Any]:
     """按主体 / 属性 / 文档 / 冲突查限定事实:行结构与 /search 的 specs 相同,带总数与翻页;
     主体、属性、文档、conflict_only 至少给一个(什么都不给就是整库的事实,该走翻页更明确的列法)。
     rel_path 经状态库换成 doc_id(图谱里的事实只记 doc_id)。"""
@@ -1408,9 +1440,11 @@ def graph_facts(kb_id: str, *, subject: str | None = None, subject_id: str | Non
     if not (subject or subject_id or str(prop or "").strip() or doc_id or rel_path or conflict_only):
         raise ValueError("subject, subject_id, property, doc_id, rel_path or conflict_only is required")
     doc_id = library.resolve_doc(settings, kb_id, doc_id=doc_id, rel_path=rel_path)
+    extra = {"read_version": readable_versions(settings, {kb_id: read_version})[kb_id]} if read_version else {}
     return store.graph.facts(settings.sources[kb_id], subject=subject, subject_id=subject_id, prop=prop, match=match,
                                 doc_id=doc_id, conflict_only=conflict_only, history=history, as_of=as_of, limit=limit, offset=offset,
-                                fields=FACT_FIELDS, expected_graph_version=expected_graph_version, content_version=content_version, timeout=ss.channel_timeout)
+                                fields=FACT_FIELDS, expected_graph_version=expected_graph_version, content_version=content_version, timeout=ss.channel_timeout,
+                                **extra)
 
 
 def graph_pages(kb_id: str, *, kind: str | None = None, title: str | None = None, page_id: str | None = None, entity_id: str | None = None,

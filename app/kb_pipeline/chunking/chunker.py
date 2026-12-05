@@ -28,12 +28,12 @@ from typing import Any
 from ..headings import clean_heading_text, is_short_lead_in
 from ..models import ParsedBlock, UnifiedChunk
 from ..parsers.code_source import code_locator
-from ..parsers.common import matched_colspan_prefix
+from ..parsers.common import SOURCE_TEXT_LABEL, matched_colspan_prefix
 from ..utils import count_tokens, split_sentences
 from .context import evidence_text
 from .packing import (combined_owner, heading_body_flow, is_inline_icon, join_pieces, owns_code_intro, pack_prose,
                       same_column_before, same_structure, source_regions, starts_heading)
-from .sections import SectionSources, same_section
+from .sections import NotesBoundary, SectionSources, same_section
 
 VISUAL_TYPES = frozenset({"vision", "image", "chart"})
 TEXT_LIKE_TYPES = frozenset({"text", "title", "list", "equation", "page", "slide"})
@@ -352,12 +352,27 @@ def split_table_text(text: str, max_tokens: int) -> list[str]:
     # (2026-09-07 sampling: table continuation chunks were numeric rows without column
     # names). When the lead-in is too long, keep only the prefixed lines and put the rest into the first
     # chunk as body lines.
-    first_table = next((k for k, l in enumerate(lines) if _TABLE_LINE_RE.match(l)), len(lines))
-    lead = [l for l in lines[:first_table] if l.strip()]
+    # The first row, the header and the column names are looked for above SOURCE_TEXT_LABEL only: what follows the
+    # label is text of the page, not of the table. A table with no row above it (its body is a picture) is a table
+    # without rows, whatever its source text prints: its head is the TITLE / CAPTION / SHEET / ROWS / HEADER lines
+    # above the label, and the rest is body, the label and the lines after it included. Looked for in the whole text,
+    # a kept line printed with bars was taken for the first row, the label went into the header context, and the
+    # kept lines were cut by cell under column names nothing established; a kept line opening with such a prefix was
+    # carried in every chunk above the label (a HEADER line named the columns, and was in no chunk itself).
+    label_at = next((k for k, l in enumerate(lines) if l.strip() == SOURCE_TEXT_LABEL), None)
+    first_table = next((k for k, l in enumerate(lines[:label_at]) if _TABLE_LINE_RE.match(l)), None)
     extra_body: list[str] = []
-    if count_tokens("\n".join(lead)) > max_tokens // 3:
-        extra_body = [l for l in lead if not l.lstrip().startswith(_HEAD_PREFIXES)]
-        lead = [l for l in lead if l.lstrip().startswith(_HEAD_PREFIXES)]
+    if first_table is None and label_at is not None:
+        above = [l for l in lines[:label_at] if l.strip()]
+        lead = [l for l in above if l.lstrip().startswith(_HEAD_PREFIXES)]
+        extra_body = [l for l in above if not l.lstrip().startswith(_HEAD_PREFIXES)]
+        first_table = label_at
+    else:
+        first_table = len(lines) if first_table is None else first_table
+        lead = [l for l in lines[:first_table] if l.strip()]
+        if count_tokens("\n".join(lead)) > max_tokens // 3:
+            extra_body = [l for l in lead if not l.lstrip().startswith(_HEAD_PREFIXES)]
+            lead = [l for l in lead if l.lstrip().startswith(_HEAD_PREFIXES)]
     columns = [l for l in lead if l.lstrip().startswith("HEADER:")]         # the header lines that name the columns
     context = [l for l in lead if l not in columns]                         # the rest: title, caption, SHEET / ROWS
     body = extra_body + lines[first_table:]
@@ -381,8 +396,11 @@ def split_table_text(text: str, max_tokens: int) -> list[str]:
                 header_cells = unnamed
                 break
     # Every line of a native table block is a data row; in other tables a line without a bar is a table note, a
-    # footnote or original text that was not turned into a table: not split by cell, no column names
-    entries = [(l, native or "|" in l) for l in body if l.strip()]
+    # footnote or original text that was not turned into a table: not split by cell, no column names. Nor is
+    # anything after SOURCE_TEXT_LABEL, bar or not: which cell its words belong to was never established, so it
+    # is split as text and keeps its bars, and no column name is put before any piece of it
+    source = next((k for k, l in enumerate(body) if l.strip() == SOURCE_TEXT_LABEL), len(body))
+    entries = [(l, k < source and (native or "|" in l)) for k, l in enumerate(body) if l.strip()]
 
     def room(head_lines: list[str]) -> int:
         return max_tokens - (count_tokens("\n".join(head_lines)) + 1 if head_lines else 0)
@@ -408,22 +426,33 @@ def split_table_text(text: str, max_tokens: int) -> list[str]:
     cur: list[str] = []
     cur_tokens = 0
     cur_named = expand_all
+    # Source text after the table (SOURCE_TEXT_LABEL) has no cells established. A chunk that starts inside it gets
+    # the label again, so that the chunk read alone says so.
+    after_label = False
+    label = count_tokens(SOURCE_TEXT_LABEL) + 1
     for k, (line, is_row) in enumerate(entries):
-        fits = count_tokens(line) + 1 <= budgets[False]
+        # after the label a piece may open a chunk and have the label put before it: room is kept for that
+        spare = label if after_label and label < min(budgets.values()) // 2 else 0
+        fits = count_tokens(line) + 1 <= budgets[False] - spare
         if is_row:
             named = expand_all or not fits
-            parts = _split_table_row(line, budgets[True] - 1, header_cells, native=native) if named else [line]
+            parts = _split_table_row(line, budgets[True] - 1 - spare, header_cells, native=native) if named else [line]
         else:
             named = k < len(opening) or (cur_named if cur else expand_all)   # table notes and footnotes follow the chunk before them
-            parts = [line] if count_tokens(line) + 1 <= budgets[named] else _split_long_line(line, budgets[named] - 1)
+            parts = ([line] if count_tokens(line) + 1 <= budgets[named] - spare
+                     else _split_long_line(line, budgets[named] - 1 - spare))
         for part in parts:
             t = count_tokens(part) + 1              # +1: the newline when joining back
             if cur and (named != cur_named or cur_tokens + t > budgets[named]):
                 groups.append((cur_named, cur))
                 cur, cur_tokens = [], 0
+            if not cur and after_label:
+                cur.append(SOURCE_TEXT_LABEL)
+                cur_tokens += count_tokens(SOURCE_TEXT_LABEL) + 1
             cur.append(part)
             cur_tokens += t
             cur_named = named
+        after_label = after_label or line.strip() == SOURCE_TEXT_LABEL
     if cur:
         groups.append((cur_named, cur))
     if not groups:
@@ -959,10 +988,14 @@ def split_visual_text(text: str, max_tokens: int) -> list[str]:
         return [text]
     parts: list[str] = []
     current: list[str] = []
-    context = [line for line in text.splitlines() if line.startswith(("TITLE:", "CAPTION:"))]
+    # The title and caption carried by every piece are those above SOURCE_TEXT_LABEL (see below): a line of the
+    # source text that opens with TITLE: or CAPTION: is text of the page, and stays where it is printed.
+    lines = text.splitlines()
+    at = next((k for k, l in enumerate(lines) if l.strip() == SOURCE_TEXT_LABEL), len(lines))
+    context = [line for line in lines[:at] if line.startswith(("TITLE:", "CAPTION:"))]
     prefix = "\n".join(context)
     if count_tokens(prefix) <= max_tokens // 3:
-        text = "\n".join(line for line in text.splitlines() if line not in context)
+        text = "\n".join([line for line in lines[:at] if line not in context] + lines[at:])
     else:
         prefix = ""  # Keep an unusually long caption as body evidence, without truncation.
 
@@ -971,16 +1004,35 @@ def split_visual_text(text: str, max_tokens: int) -> list[str]:
     def render(lines):
         return "\n".join(([prefix] if prefix else []) + lines)
 
+    # A picture that was a table whose body is the picture (table_repair.route_image_only_tables) keeps the text its
+    # place prints after SOURCE_TEXT_LABEL. It is text of the page whose cells were never established: never cut as a
+    # table (lines printed with bars made a table segment, and a long one was cut by cell under made-up column
+    # names), and a piece of it that opens a chunk gets the label again, as in a table (split_table_text)
+    lines = text.splitlines()
+    at = next((k for k, l in enumerate(lines) if l.strip() == SOURCE_TEXT_LABEL), None)
+    segments = (_segments(text) if at is None       # without the label, cut as it always was
+                else _segments("\n".join(lines[:at])) + [("source", "\n".join(lines[at:]))])
+    spare = count_tokens(SOURCE_TEXT_LABEL) + 1
+    after_label = False
+
     def add(value: str) -> None:
         if current and count_tokens(render(current + [value])) > max_tokens:
             parts.append(render(current))
             current.clear()
+            if after_label:
+                current.append(SOURCE_TEXT_LABEL)
         current.append(value)
 
-    for kind, segment in _segments(text):
+    for kind, segment in segments:
         if kind in {"table", "fence"}:
             for part in chunk_text(segment, body_budget, 0):
                 add(part)
+        elif kind == "source":
+            for line in segment.splitlines():
+                if line.strip():
+                    for part in chunk_text(line, max(1, body_budget - spare), 0):
+                        add(part)
+                after_label = True
         else:
             for line in segment.splitlines():
                 if not line.strip():
@@ -1085,28 +1137,44 @@ def blocks_to_chunks(
 
     result: list[UnifiedChunk] = []
     per_block: dict[str, int] = {}
+    notes = NotesBoundary()
     for piece in pieces:
         block = resolve_sections(piece["block"])
+        text, tokens = piece["text"], piece["tokens"]
+        # A chunk that starts inside a block's trailing notes (a slide's speaker notes, boundary given by the
+        # parser in notes_from) repeats the notes' label line: which chunk a search returns must not decide
+        # whether a note reads as slide text. Applied after packing, so the cuts and the overlaps stay as they
+        # were; the label can take a chunk a few tokens over the budget, like a TITLE line does.
+        label = notes.label_for(block, text)
+        if label:
+            text = f"{label}\n{text}"
+            tokens = count_tokens(evidence_text(text, block.metadata))
         idx = per_block.get(block.block_id, 0)
         per_block[block.block_id] = idx + 1
-        digest = hashlib.sha256(evidence_text(piece["text"], block.metadata).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(evidence_text(text, block.metadata).encode("utf-8")).hexdigest()
         chunk_uid = f"{kb_id}:{file_key}:{content_version}:{parser_profile}:{block.block_id}:{idx}:{digest}"
         result.append(
             UnifiedChunk(
                 chunk_uid=chunk_uid,
                 chunk_index=len(result),
-                text=piece["text"],
+                text=text,
                 block=block,
-                token_count=piece["tokens"],
+                token_count=tokens,
             )
         )
     # The complete layout is part of every reference: even unchanged text may
     # acquire different positions or neighbors after a reparse.
     from ..utils import stable_json_hash
-    revision = stable_json_hash([(c.chunk_uid, c.block.metadata, c.block.page_idx) for c in result])
+    revision = stable_json_hash([(c.chunk_uid, {k: v for k, v in c.block.metadata.items() if k not in CHUNKING_ONLY_METADATA},
+                                  c.block.page_idx) for c in result])
     for chunk in result:
         chunk.chunk_uid += ":" + revision
     return result
+
+
+# Block metadata that only steers chunking and says nothing about the layout: it stays out of the chunk revision,
+# so a file whose chunks keep their text and layout keeps its chunk ids (notes_from: see sections.NotesBoundary)
+CHUNKING_ONLY_METADATA = frozenset({"notes_from"})
 
 
 # ── Embedding prefix ──────────────────────────────────────────────────────

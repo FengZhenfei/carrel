@@ -21,6 +21,7 @@ from _support import _client, _ext, _unit
     "Review", "Revisions", "Revert",                                                                                  # rev + letters
     "P. Smith", "table tennis", "Note Taking", "Section Chief", "Equation Solver",                                    # keyword, separator, a word
     "表 Orders", "表Items",                                                                                            # a database table, not "Table 3"
+    "p50", "p99", "P0", "P1", "p 12", "p12",                                                                         # F6: a page is p. or pp. and a number
 ])
 def test_ordinary_names_are_not_references(name):
     assert not is_reference_name(name)
@@ -28,7 +29,7 @@ def test_ordinary_names_are_not_references(name):
 
 @pytest.mark.parametrize("name", [
     "Section 3", "Sec. 4.2", "Fig. 2", "Fig.2", "Figure 5a", "Table 4", "Table 3.2", "Table 3-1", "table1", "Chapter 7", "Page 12",
-    "p. 12", "p 12", "p12", "Note 15", "Footnote 3", "Eq. 5", "Equation 12", "Appendix 1",
+    "p. 12", "p.12", "pp. 3-5", "Note 15", "Footnote 3", "Eq. 5", "Equation 12", "Appendix 1",
     "图5", "图 5", "表 3.2", "注 2", "公式 7",
     "Appendix A", "Appendix B.1", "Table A1", "Figure A-2", "附录A", "附录 A", "图a",          # a letter label: one letter, optional number
     "000-12345", "001-79553 *J", "Rev *J", "Rev. *J", "Rev A", "Rev. B", "Revision 2", "rev2", "*J",
@@ -199,8 +200,9 @@ def test_summary_lines_are_still_not_rows():
     summary = "Sheet: Books\nRows: 2\nTitle: Catalogue of the reading room, 2020 edition\nColumns: Title | Author\n"
     (section,) = parse_table_text(summary + rows)                          # a workbook sheet
     assert [r["cells"] for r in section["rows"]] == [["Short Stories", "Ann Lee"], ["Field Notes", "Cy Dow"]]
-    # the summary of a second sheet follows the rows of the first one
-    sections = parse_table_text(rows + "\n" + summary.replace("Books", "More") + rows.replace("Books", "More"))
+    # the summary of a second sheet follows the rows of the first one, in a chunk of its own (a unit joins its chunks
+    # with a blank line, units._flush)
+    sections = parse_table_text(rows + "\n\n" + summary.replace("Books", "More") + "\n" + rows.replace("Books", "More"))
     assert [(s["sheet"], len(s["rows"])) for s in sections] == [("Books", 2), ("More", 2)]
     # a csv file has no sheet name: its summary starts with the file type and "Rows:"
     (section,) = parse_table_text("CSV\nRows: 2\nTitle: exported on request\nColumns: Title | Author\n"
@@ -281,3 +283,117 @@ def test_the_time_window_reads_effective_and_document_dates_as_before():
     })
     assert got == {"effective inside": 1.1, "effective outside": 0.8, "effective inside, observed outside": 1.1, "report inside": 1.1,
                    "report outside": 0.8, "report with a version, no date": 1.1, "undated": 1.1}
+
+
+def test_a_first_column_called_sheet_or_rows_is_data_outside_the_summary_block():
+    """C11 tail: a row written column by column whose first column is called Sheet or Rows was taken for the start of
+    a summary block, which swallowed it and every row after it (two rows of data, zero rows read)."""
+    for first in ("Sheet", "Rows", "Name"):
+        (section,) = parse_table_text(f"SHEET: Books\nROWS: 7-8\n{first}: alpha | Author: Bo | Year: 2020\n"
+                                      f"{first}: beta | Author: Cy | Year: 2021")
+        assert section["rows"] == [{"labelled": {first: "alpha", "Author": "Bo", "Year": "2020"}, "row_number": 7},
+                                   {"labelled": {first: "beta", "Author": "Cy", "Year": "2021"}, "row_number": 8}], first
+        # a value that is only a number is still a row when the line carries more columns
+        (section,) = parse_table_text(f"SHEET: Books\nROWS: 7-7\n{first}: 12 | Author: Bo")
+        assert section["rows"] == [{"labelled": {first: "12", "Author": "Bo"}, "row_number": 7}], first
+    # the same table split over two chunks of one unit is still put together, after a real summary block
+    summary = "Sheet: Q1 | Q2 plan\nRows: 4\nTitle: planning sheet\nColumns: Sheet | Owner\n"
+    chunks = ("SHEET: Q1 | Q2 plan\nROWS: 2-3\nSheet: alpha | Owner: Bo\nSheet: beta | Owner: Cy\n\n"
+              "SHEET: Q1 | Q2 plan\nROWS: 4-5\nSheet: gamma | Owner: Di\nSheet: delta | Owner: Ed")
+    sections = parse_table_text(summary + chunks)
+    assert [[r["labelled"]["Sheet"] for r in s["rows"]] for s in sections] == [["alpha", "beta"], ["gamma", "delta"]]
+    assert {s["sheet"] for s in sections} == {"Q1 | Q2 plan"}
+    book = '{"row_type": "product", "key_column": "", "name_column": "Sheet", "references": [], "date_column": ""}'
+    tx, unit = _table("SHEET: Books\nROWS: 2-4\nSheet: Short Stories | Author: Ann Lee | Year: 2019\n"
+                      "Sheet: Field Notes | Author: Cy Dow | Year: 2020\nSheet: Last One | Author: Di Eng | Year: 2021", book)
+    assert tx.wants(unit)
+    assert [e["name"] for e in tx.extract(unit).entities] == ["Short Stories", "Field Notes", "Last One"]
+    assert ("Field Notes", "Author", "Cy Dow") in _facts(tx, unit)
+
+
+def test_a_sparse_wide_table_s_sheet_and_rows_cells_are_data(tmp_path):
+    """C11: a wide CSV whose first two columns are called Sheet and Rows is written column by column, and a sparse row
+    shows only its filled cells: a row with only Sheet ("Sheet: s0") followed by a row with only Rows ("Rows: 12") has
+    the shape of a summary block, which swallowed both and every row after them in the chunk (0 of 4 rows read). A
+    summary block is a chunk of its own; built with the real CSV parser, chunker and units."""
+    from kb_pipeline.chunking.chunker import blocks_to_chunks
+    from kb_pipeline.graph.units import ChunkRef, build_units
+    from kb_pipeline.parsers.native_table import parse_native_table
+
+    cols = ["Sheet", "Rows"] + [f"Measurement column number {i}" for i in range(1, 31)]
+    rows = [cols, ["s0", ""] + [""] * 30, ["", "12"] + [""] * 30, ["s2", "13", "x"] + [""] * 29, ["s3", "14"] + [""] * 30]
+    path = tmp_path / "sparse.csv"
+    path.write_text("\n".join(",".join(r) for r in rows) + "\n", encoding="utf-8")
+    chunks = blocks_to_chunks(kb_id="kb", file_key=1, content_version="c1", parser_profile="p",
+                              blocks=parse_native_table(path, max_tokens=200, overlap_tokens=0), max_tokens=200, overlap_tokens=0)
+    refs = [ChunkRef(point_id=f"p{c.chunk_index}", chunk_uid=f"u{c.chunk_index}", doc_id="kb:1", content_version="c1",
+                     chunk_index=c.chunk_index, block_id=c.block.block_id, block_type=c.block.block_type, section_path=[],
+                     text=c.text, n_tokens=c.token_count, rel_path="sparse.csv", filename="sparse.csv") for c in chunks]
+    (unit,) = build_units(refs, kb_id="kb", unit_chunks=3)
+    assert "\nSheet: s0\nRows: 12\n" in unit.text                   # the shape that used to be swallowed
+    sections = parse_table_text(unit.text)
+    assert [r["labelled"] for s in sections for r in s["rows"]] == [
+        {"Sheet": "s0"}, {"Rows": "12"}, {"Sheet": "s2", "Rows": "13", "Measurement column number 1": "x"},
+        {"Sheet": "s3", "Rows": "14"}]
+    # the summary block's own lines ("CSV", "Rows: 5", "Columns: ...") are still no rows
+    assert not any("Columns" in r["labelled"] or r["labelled"].get("Rows") == "5" for s in sections for r in s["rows"])
+    # a summary block of a second sheet after the first sheet's rows is still skipped
+    s1, s2 = parse_table_text("SHEET: S1\nROWS: 2-3\nSheet: a | X: 1\nRows: 2\n\nSheet: S2\nRows: 2\nColumns: Sheet | Rows | X\n\n"
+                              "SHEET: S2\nROWS: 2-3\nSheet: c | X: 3\nRows: 4")
+    assert [r["labelled"] for r in s1["rows"]] == [{"Sheet": "a", "X": "1"}, {"Rows": "2"}]
+    assert (s2["sheet"], [r["labelled"] for r in s2["rows"]]) == ("S2", [{"Sheet": "c", "X": "3"}, {"Rows": "4"}])
+    # and so is one whose chunk starts with the chunker's title line, as a workbook's chunks do in the libraries (the
+    # first version of this fix read 156 such summary lines of three libraries as rows)
+    data, setting = parse_table_text(
+        "SHEET: data\nROWS: 335-336\nHEADER: group | T.stage\nGroup2 | T3\nGroup2 | T2\n\n"
+        "TITLE: setting summary\nSheet: setting\nRows: 5\nColumns: Pathologic.stage\n\n"
+        "TITLE: setting rows\nSHEET: setting\nROWS: 2-5\nHEADER: Pathologic.stage\nStage I\nStage II\nStage III\nStage IV")
+    assert [r["cells"] for r in data["rows"]][:2] == [["Group2", "T3"], ["Group2", "T2"]]
+    assert not any("Sheet: setting" in c or "Rows: 5" in c or c.startswith("Columns:")
+                   for r in data["rows"] + setting["rows"] for c in r["cells"])
+    assert [r["cells"] for r in setting["rows"]] == [["Stage I"], ["Stage II"], ["Stage III"], ["Stage IV"]]
+
+
+def test_a_lone_rows_count_inside_a_data_block_is_a_row(tmp_path):
+    """C11 tail: a wide CSV whose first column is called Rows is written column by column; a row with only that cell
+    filled reads "Rows: 12", the shape of a summary block's count line. Inside a data block (after ROWS: ...) it was
+    taken for a summary and swallowed. Built with the real CSV parser."""
+    from kb_pipeline.parsers.native_table import parse_native_table
+
+    cols = ["Rows"] + [f"Measurement column number {i}" for i in range(1, 41)]
+    rows = [cols, ["12"] + [""] * 40, ["13"] + [f"value {i}" for i in range(1, 41)],
+            ["14"] + [f"other {i}" for i in range(1, 41)]]
+    path = tmp_path / "wide.csv"
+    path.write_text("\n".join(",".join(r) for r in rows) + "\n", encoding="utf-8")
+    text = "\n".join(b.text for b in parse_native_table(path, max_tokens=240, overlap_tokens=0))
+    assert "ROWS: 2-2\nRows: 12\n" in text                         # the shape that used to be swallowed
+    sections = parse_table_text(text)
+    keys = {r["labelled"]["Rows"] for s in sections for r in s["rows"] if "labelled" in r}
+    assert keys == {"12", "13", "14"}
+    # the summary block's own count line ("CSV" then "Rows: 4") is still no row
+    assert "4" not in keys
+    # a lone count after another data row is a row too
+    (section,) = parse_table_text("SHEET: S\nROWS: 7-8\nRows: 11 | X: 1\nRows: 12")
+    assert section["rows"] == [{"labelled": {"Rows": "11", "X": "1"}, "row_number": 7},
+                               {"labelled": {"Rows": "12"}, "row_number": 8}]
+    # a second sheet's summary block (with a title line) after the first sheet's data is still skipped
+    s1, s2 = parse_table_text("SHEET: S1\nROWS: 2-3\nHEADER: K | V\na | 1\nb | 2\n\nSheet: S2\nRows: 5\nTitle: Note line\n"
+                              "Columns: Rows | X\n\nSHEET: S2\nROWS: 2-3\nRows: 12\nRows: 13 | X: q")
+    assert (s1["sheet"], [r["cells"] for r in s1["rows"]]) == ("S1", [["a", "1"], ["b", "2"]])
+    assert (s2["sheet"], s2["rows"]) == ("S2", [{"labelled": {"Rows": "12"}, "row_number": 2},
+                                                {"labelled": {"Rows": "13", "X": "q"}, "row_number": 3}])
+
+
+def test_the_table_route_cache_key_follows_how_rows_are_read(monkeypatch):
+    """C11 changed how a table unit's rows are read; the rule extraction of those units is cached by unit, so its key
+    carries the rows version (Codex's review: the cache kept the rows read before). Only the table route's key: the
+    extraction fingerprint of the library, which every text unit shares, does not change."""
+    from types import SimpleNamespace
+    from kb_pipeline.graph import tables, unit_cache
+
+    unit = SimpleNamespace(unit_id="u1", time_contexts=None)
+    route = SimpleNamespace(ambiguous_names=lambda: set(), wants=lambda u: True, profiles={}, unit_tables={"u1": []},
+                            _rows=lambda u: ([], None), _name=lambda p, v: ("", None))
+    before = unit_cache.fingerprints("base", [unit], set(), route)["u1"]
+    monkeypatch.setattr(tables, "ROWS_VERSION", "rows-next")
+    assert unit_cache.fingerprints("base", [unit], set(), route)["u1"] != before

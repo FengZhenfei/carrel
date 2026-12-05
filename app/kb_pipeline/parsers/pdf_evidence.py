@@ -5,6 +5,7 @@ no domain vocabulary or known answers participate in selecting a region.
 """
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from pathlib import Path
@@ -50,9 +51,15 @@ def normalize_ranges(text: str) -> str:
                   r"\1-", text)
 
 
+@functools.lru_cache(maxsize=64)
+def _norm_body(body: str) -> str:
+    # A table's text, or a row of it, is looked in for every span of a region: normalised once, not for every span.
+    return _norm(body)
+
+
 def _span_present(span: str, body: str) -> bool:
     text = normalize_table_presentation(_norm(span))
-    body = _norm(body)
+    body = _norm_body(body)
     if text in body:
         return True
     # A list bullet or a printed HTML line break may survive native extraction
@@ -83,6 +90,16 @@ def source_span_present(span: str, body: str, spans: list[dict]) -> bool:
     if len(following) != 1:
         return False
     return _span_present(span.rstrip()[:-1] + following[0]["text"].strip(), body)
+
+
+def source_spans_missing(spans: list[dict], got: str) -> list[dict]:
+    """The spans of a region's text layer that a table does not hold; got is the table's table_evidence_text.
+
+    A span of one character cannot be looked up in a table as text, nor can a dash or an ellipsis: those are not
+    judged here."""
+    return [s for s in spans if len(_norm(text := s.get("text", "").strip())) >= 2
+            and not re.fullmatch(r"[\s\-‐‑‒–—]+", text) and _norm(text) != "…"
+            and not source_span_present(text, got, spans)]
 
 
 def _rect(page, box):
@@ -142,16 +159,22 @@ def _unreadable_native_glyphs(page, fonts=None) -> list[tuple[float, float]]:
               for line in b.get("lines", []) for span in line.get("spans", [])
               for c in span.get("chars", []) if len(c["c"]) == 1 and c["c"].isspace() and not c.get("synthetic")}
     name = lambda value: re.sub(r"[\s-]", "", value.split("+")[-1]).casefold()
+    # What the library raises for a font program it cannot read (damaged, cut short): RuntimeError in older PyMuPDF,
+    # an FzErrorBase (FzErrorLibrary) in PyMuPDF 1.24 and later, which is no RuntimeError.
+    unreadable = (RuntimeError,) + tuple(error for error in [getattr(getattr(pymupdf, "mupdf", None), "FzErrorBase", None)]
+                                         if isinstance(error, type) and issubclass(error, BaseException))
     by_name = {}
     for item in page.get_fonts():
         xref = item[0]
         if xref not in fonts:
-            data = page.parent.extract_font(xref)[3]
             try:
+                data = page.parent.extract_font(xref)[3]
                 font = pymupdf.Font(fontbuffer=data) if data else None
                 fonts[xref] = {c: font.has_glyph(c) for c in font.valid_codepoints()
                                if chr(c).isspace()} if font else {}
-            except RuntimeError:
+            except unreadable:
+                # Such a font says nothing about its glyphs, like one that is not embedded: it is left alone, and
+                # every other font of the page is checked as before.
                 fonts[xref] = {}
         by_name.setdefault(name(item[3]), []).append(fonts[xref])
     bad = []
@@ -255,10 +278,18 @@ def add_pdf_region_evidence(blocks: list[ParsedBlock], path: Path, cache_dir: Pa
             rect = _rect(page, block.bbox)
             if rect.is_empty:
                 continue
-            if block.page_idx not in bad_by_page:
-                bad_by_page[block.page_idx] = _unreadable_native_glyphs(page, fonts)
-            bad_glyphs = bad_by_page[block.page_idx]
-            native, native_spans, omitted = _native_region(page, rect, bad_glyphs)
+            # The recogniser's places are in the frame of the page as it is shown, get_text reads and clips in the
+            # frame of the page as it is stored. On a page stored turned (/Rotate) the text of a place cannot be read
+            # by its coordinates, and none is read there, as pdf_images and the layout signals of mineru_pdf leave
+            # such pages alone. What needs no coordinates is kept: a footnote, a legend in it, and the review picture
+            # (get_pixmap crops in the frame as shown).
+            turned = bool(page.rotation)
+            if turned:
+                native, native_spans, omitted = "", [], 0
+            else:
+                if block.page_idx not in bad_by_page:
+                    bad_by_page[block.page_idx] = _unreadable_native_glyphs(page, fonts)
+                native, native_spans, omitted = _native_region(page, rect, bad_by_page[block.page_idx])
             if omitted:
                 block.metadata["pdf_native_lines_omitted"] = omitted
             if block.block_type != "table":
@@ -270,10 +301,7 @@ def add_pdf_region_evidence(blocks: list[ParsedBlock], path: Path, cache_dir: Pa
                                     str(block.metadata.get("source_footnote") or "")]))
             # get_text(sort=True) inserts spaces between cells. Compare individual
             # spans, not whole rows joined across Markdown column separators.
-            spans = [s.get("text", "").strip() for s in native_spans]
-            missing = list(dict.fromkeys(s for s in spans if len(_norm(s)) >= 2
-                and not re.fullmatch(r"[\s\-‐‑‒–—]+", s) and _norm(s) != "…"
-                and not source_span_present(s, got, native_spans)))
+            missing = list(dict.fromkeys(s.get("text", "").strip() for s in source_spans_missing(native_spans, got)))
             # Look only below this table, in its column, stopping before another
             # content region. A distant or adjacent-column legend is not adopted.
             bottom = min(page.rect.height, rect.y1 + page.rect.height * .12)
@@ -285,7 +313,8 @@ def add_pdf_region_evidence(blocks: list[ParsedBlock], path: Path, cache_dir: Pa
                 r = _rect(page, other.bbox)
                 if r.y0 >= rect.y1 and min(r.x1, rect.x1) > max(r.x0, rect.x0):
                     bottom = min(bottom, r.y0)
-            below, _, _ = _native_region(page, pymupdf.Rect(rect.x0, rect.y1, rect.x1, bottom), bad_glyphs)
+            below = "" if turned else _native_region(page, pymupdf.Rect(rect.x0, rect.y1, rect.x1, bottom),
+                                                     bad_by_page[block.page_idx])[0]
             legend_terms = (r"(?:\blegend\b|\bsymbols?\b|图例|符号说明|"
                             r"[“\"‘'][^“”\"‘’'\n]{1,8}[”\"’']\s*(?:指的是|表示|代表|means|denotes|indicates))")
             footnote = str(block.metadata.get("source_footnote") or "")

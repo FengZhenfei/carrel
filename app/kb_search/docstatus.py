@@ -23,10 +23,44 @@ EXCLUDED_MAX = 2000         # 一个库最多排除多少条路径(再多说明�
 _lock = threading.Lock()
 _corrections: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}     # 更正文件路径 → ((mtime_ns, size), 解析结果)
 _files: dict[str, tuple[float, list[str]]] = {}                           # kb_id → (读的时刻, 全部未删除文档的 rel_path)
+_overlays: dict[tuple[str, int, int], list[dict[str, Any]]] = {}         # 候选请求文件 (路径, mtime, size) → 它带的记录
 
 
-def corrections_of(settings: Settings, source: KBSource) -> dict[str, Any]:
-    """这个库的更正文件(解析过的);没有文件就是空的更正。"""
+def corrections_of(settings: Settings, source: KBSource, version: str | None = None) -> dict[str, Any]:
+    """这个库的更正文件(解析过的);没有文件就是空的更正。version:读一个保留着的版本(候选)时,用它建图时的更正:
+    更正文件加上候选自己带的记录(还没写进文件),这样读候选看到的文档状态就是候选里的。"""
+    official = _file_corrections(settings, source)
+    if not version:
+        return official
+    from kb_pipeline.graph.candidates import candidate_file, overlay_records, with_overlay
+    try:
+        path = candidate_file(settings, source, str(version))
+        if not path.is_file():
+            return official                          # not a candidate: a version published the usual way
+        st = path.stat()
+        key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+        with _lock:
+            records = _overlays.get(key)
+        if records is None:
+            records = overlay_records(settings, source, str(version))
+            with _lock:
+                _overlays[key] = records
+        if not records:
+            return official
+        known = {r.get("id") for r in official.get("records") or []}
+        if all(r["id"] in known for r in records):
+            return official                          # published: its records are in the file already
+        return with_overlay(official, records)
+    except (OSError, ValueError) as exc:          # an unreadable or clashing candidate request: refuse, do not guess
+        return {**official, "errors": [*(official.get("errors") or []), f"candidate records unusable: {type(exc).__name__}"]}
+
+
+def pinned(scope: dict[str, Any] | None, source: KBSource) -> str | None:
+    """The stored version a request reads for this library instead of the live one, if any."""
+    return ((scope or {}).get("pinned_versions") or {}).get(str(getattr(source, "kb_id", "") or ""))
+
+
+def _file_corrections(settings: Settings, source: KBSource) -> dict[str, Any]:
     path = corrections_path(settings, str(getattr(source, "kb_id", "") or ""))
     if path is None:
         return load_corrections(None)
@@ -62,7 +96,7 @@ def excluded_paths(settings: Settings, source: KBSource, scope: dict[str, Any], 
     """按口径不给的文档路径(召回时排除);更正文件里没写文档状态就是空。"""
     if scope.get("mode") == "history":
         return []
-    corr = corrections_of(settings, source)
+    corr = corrections_of(settings, source, pinned(scope, source))
     if not corr.get("documents"):
         return []
     out = [rp for rp in _doc_paths(settings, source.kb_id) if not document_in_scope(document_status(rp, corr), scope)]
@@ -73,7 +107,7 @@ def allowed(settings: Settings, source: KBSource, rel_path: Any, scope: dict[str
     """单条候选按口径给不给(图路、视觉路的候选在融合时用)。"""
     if scope.get("mode") == "history":
         return True
-    corr = corrections_of(settings, source)
+    corr = corrections_of(settings, source, pinned(scope, source))
     if corr.get("errors"):
         return False
     if not corr.get("documents"):
@@ -93,7 +127,7 @@ def annotate(settings: Settings, rows: Iterable[dict[str, Any]], scope: dict[str
         rel = str(row.get("rel_path") or "")
         if source is None or not rel:
             continue
-        corr = corrections_of(settings, source)
+        corr = corrections_of(settings, source, pinned(scope, source))
         if not corr.get("documents"):
             continue
         item = document_status(rel, corr)
@@ -172,18 +206,21 @@ def annotate_dates(settings: Settings, rows: list[dict[str, Any]], scope: dict[s
     return rows, stats
 
 
-def graph_refresh_pending(settings: Settings, source: KBSource) -> bool:
-    """Fail closed for current derived answers while a correction/date refresh is pending."""
+def graph_refresh_pending(settings: Settings, source: KBSource, version: str | None = None) -> bool:
+    """Fail closed for current derived answers while a correction/date refresh is pending. version: a stored version
+    a request reads (a candidate) is compared with its own build record and the corrections it was built with."""
     import json
     from kb_pipeline.graph.corrections import effective_sha, status_fingerprint
 
     if corrections_path(settings, source.kb_id) is None:
         return False
-    corr = corrections_of(settings, source)
+    corr = corrections_of(settings, source, version)
     if corr.get("errors"):
         return True
     with db.connect(settings.state_db) as con:
-        row = db.latest_successful_graph_build(con, source.kb_id)
+        row = db.graph_build_by_version(con, source.collection, version) if version else None
+        if row is None:                               # the live version, or one without a record: as before
+            row = db.latest_successful_graph_build(con, source.kb_id)
         if row is None:
             return False
         try:
@@ -208,7 +245,7 @@ def page_allowed(settings, source, page, scope, *, paths=None):
     ids = page.get("doc_ids") or []
     if paths is not None:
         rels.extend(paths.get(str(d), "") for d in ids)
-    corr = corrections_of(settings, source)
+    corr = corrections_of(settings, source, pinned(scope, source))
     if not corr.get("documents") and not corr.get("errors"):
         return True
     if not rels or any(not p for p in rels):

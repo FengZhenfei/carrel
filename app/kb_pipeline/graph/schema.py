@@ -16,7 +16,7 @@ from typing import Any, Iterable
 from ..utils import count_tokens
 from . import prompts
 from .extract import normalize_predicate
-from .llm import ChatClient, LLMInputBudgetExceeded, LLMInterrupted
+from .llm import ChatClient, LLMInputBudgetExceeded, LLMInterrupted, LLMMalformedResponse
 from .sampling_budget import estimate_text
 from .units import classify_unit_text
 
@@ -26,7 +26,10 @@ SAMPLE_SEED = 20260823
 SAMPLE_POOL_MAX = 300
 MIN_PREDICATES = 8
 MAX_PREDICATES = 20
-MAX_ENTITY_TYPES = 30            # the type menu with definitions goes into the extraction prompt; kb_001 once induced 82 types
+MAX_ENTITY_TYPES = 30            # The type menu and definitions must fit in the extraction prompt.
+# Draw representative samples for definitions and the scenario profile, reducing the budget on retries.
+FOCUS_TOKEN_BUDGETS = (32_000, 16_000, 8_000)
+PROFILE_AXES = ("date", "version", "none")       # the answers PROFILE_PROMPT allows; "auto" means no answer
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
@@ -57,6 +60,99 @@ def _allocate(sizes: list[int], total: int) -> list[int]:
         if not progressed:
             break
     return quotas
+
+
+class LabelInductionIncomplete(ValueError):
+    """A step of label induction gave no usable answer after its retries: no version is made from it (B1). step names
+    the step for the console ("definitions", "profile", or "check" for the final completeness check)."""
+
+    STEP_LABELS = {"definitions": "type definitions", "profile": "scenario profile", "check": "completeness check"}
+
+    def __init__(self, step: str, detail: str) -> None:
+        self.step = step
+        super().__init__(f"Label extraction stopped at the {self.STEP_LABELS.get(step, step)} step: {detail}; "
+                         "no label version was made and the one in effect is unchanged")
+
+
+def focus_text(docs: list[str], budget: int) -> str:
+    """A bounded part of the sample, spread over all of it (the sample is ordered by document and drawn to cover the
+    corpus, so evenly spaced picks keep that coverage): as many texts as fit in budget tokens, at least one."""
+    if not docs:
+        return ""
+    sizes = [estimate_text(d) for d in docs]
+    if sum(sizes) <= budget:
+        return " ".join(docs)
+    k = 1
+    while k < len(docs):
+        picked = _spread(list(range(len(docs))), k + 1)
+        if sum(sizes[i] for i in picked) > budget:
+            break
+        k += 1
+    picked = _spread(list(range(len(docs))), k)
+    return " ".join(docs[i] for i in sorted(picked))
+
+
+def _profile_answered(text: str) -> bool:
+    return str(parse_json_object(text).get("axis") or "").strip().lower() in PROFILE_AXES
+
+
+def induce_definitions(client: ChatClient, docs: list[str], *, persona: str, domain: str, entity_types: list[str],
+                       parent_types: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Every type gets a definition, or LabelInductionIncomplete. The reply used to pass when it defined any one
+    type, so a version could go out with a third of its types undefined, and a failed call was only logged. Types a
+    reply leaves out are asked once more on their own; a call that fails is repeated on a smaller part of the
+    sample."""
+    defs: dict[str, str] = {}
+    scopes: dict[str, str] = {}
+    last: BaseException | None = None
+    for budget in FOCUS_TOKEN_BUDGETS:
+        text = focus_text(docs, budget)
+        for _ask in range(2):                    # the types the first reply left out get one more question
+            missing = [t for t in entity_types if t not in defs]
+            if not missing:
+                return defs, scopes
+            typed = "\n".join(f"- {t} (parent: {parent_types.get(t, 'entity')})" for t in missing)
+            try:
+                raw = client.chat(prompts.TYPE_DEFINITIONS_PROMPT.format(
+                    persona=persona, domain=domain, entity_types=typed, input_text=text), max_tokens=4096,
+                    validate=lambda t, missing=missing: bool(normalize_definitions(parse_json_object(t), missing)[0]))
+            except LLMInterrupted:
+                raise
+            except Exception as exc:             # malformed twice, budget exceeded, a failed call: smaller input
+                last = exc
+                print(f"[schema] type definitions call failed at {budget} sample tokens: {type(exc).__name__}", flush=True)
+                break
+            got, got_scopes = normalize_definitions(parse_json_object(raw), missing)
+            defs.update(got)
+            scopes.update(got_scopes)
+    missing = [t for t in entity_types if t not in defs]
+    if not missing:
+        return defs, scopes
+    raise LabelInductionIncomplete(step="definitions", detail=f"{len(missing)}/{len(entity_types)} entity types got no definition"
+                                   + (f" (last error {type(last).__name__})" if last is not None else ""))
+
+
+def induce_profile(client: ChatClient, docs: list[str], *, persona: str, domain: str, typed: str,
+                   predicates_text: str, entity_types: list[str], predicates: list[dict[str, Any]]) -> dict[str, Any]:
+    """The scenario profile with a valid axis (date, version or none), or LabelInductionIncomplete. A failed call
+    used to leave the version without a profile and say so only in the log."""
+    last: BaseException | None = None
+    for budget in FOCUS_TOKEN_BUDGETS:
+        try:
+            raw = client.chat(prompts.PROFILE_PROMPT.format(
+                persona=persona, domain=domain, entity_types=typed, predicates=predicates_text,
+                input_text=focus_text(docs, budget)), max_tokens=1024, validate=_profile_answered)
+        except LLMInterrupted:
+            raise
+        except Exception as exc:
+            last = exc
+            print(f"[schema] profile call failed at {budget} sample tokens: {type(exc).__name__}", flush=True)
+            continue
+        profile = normalize_profile_suggestion(parse_json_object(raw), entity_types=entity_types, predicates=predicates)
+        if str(profile.get("axis") or "") in PROFILE_AXES:
+            return profile
+    raise LabelInductionIncomplete(step="profile", detail="no answer with a valid axis (date, version or none)"
+                                   + (f" (last error {type(last).__name__})" if last is not None else ""))
 
 
 def _spread(items: list[Any], k: int) -> list[Any]:
@@ -355,6 +451,32 @@ def normalize_parent_types(value: Any, entity_types: list[str]) -> dict[str, str
     return out
 
 
+def recognised_parents(value: Any, entity_types: list[str]) -> set[str]:
+    """The known types a parent-mapping reply gives a valid parent: one of the upper classes or a synonym ("entity"
+    included), or another type of the table. Types it leaves out or gives an unknown parent fall back to entity."""
+    from ..ontology import upper_of_name
+
+    mapping = value.get("parent_types") if isinstance(value, dict) and "parent_types" in value else value
+    if not isinstance(mapping, dict):
+        return set()
+    lookup = {t.casefold(): t for t in entity_types}
+    valid: dict[str, bool] = {}
+    for k, v in mapping.items():
+        key = lookup.get(str(k).strip().casefold())
+        raw = str(v or "").strip()
+        if not key or not raw:
+            continue
+        other = lookup.get(raw.casefold())
+        valid[key] = bool((other and other != key) or upper_of_name(raw))   # a later entry for the same type wins,
+    return {key for key, ok in valid.items() if ok}                         # as in normalize_parent_types
+
+
+def parent_mapping_answered(value: Any, entity_types: list[str]) -> bool:
+    """A parent-mapping reply that answers the question: at least one known type mapped to a valid parent. A reply
+    that maps nothing recognisable used to put every type under entity and was cached as a success (C17(e))."""
+    return bool(recognised_parents(value, entity_types))
+
+
 def upper_parents_text() -> str:
     from ..ontology import UPPER_DESCRIPTIONS
 
@@ -631,12 +753,29 @@ def suggest(client: ChatClient, docs: list[str], *, domain: str | None = None, e
     predicates: list[dict[str, Any]] = []
     endpoint_evidence: dict[str, Any] = {}
     guard: dict[str, Any] = {}
+    parent_mapping: dict[str, Any] = {}
     if entity_types:
         progress("parents")
-        raw_parents = client.chat(prompts.PARENT_TYPES_PROMPT.format(upper_parents=upper_parents_text(),
-            persona=persona, domain=domain, entity_types="\n".join(f"- {t}" for t in entity_types)), max_tokens=1024)
+        # A reply that maps no known type to a valid parent is not cached and is asked again with the correction
+        # hint (ChatClient.validate). Still none after that: the existing fallback -- every type under entity --
+        # recorded in parent_mapping instead of passing for an answer
+        try:
+            raw_parents = client.chat(prompts.PARENT_TYPES_PROMPT.format(upper_parents=upper_parents_text(),
+                persona=persona, domain=domain, entity_types="\n".join(f"- {t}" for t in entity_types)), max_tokens=1024,
+                validate=lambda t: parent_mapping_answered(parse_json_object(t), entity_types))
+            answered = True
+        except LLMMalformedResponse as exc:
+            print(f"[schema] parent mapping unusable after the correction, every type falls back to entity: {exc!r}",
+                  flush=True)
+            raw_parents, answered = "", False
         parent_types = normalize_parent_types(parse_json_object(raw_parents), entity_types)
         uppers = _uppers_of(entity_types, parent_types)
+        valid = recognised_parents(parse_json_object(raw_parents), entity_types)
+        # valid: types the reply gave a recognised parent; fell_back: types left to the entity default (not mapped,
+        # or an unknown parent); upper_entity: types whose top-level class is entity, through the type tree
+        parent_mapping = {"answered": answered, "types": len(entity_types), "valid": len(valid),
+                          "fell_back": len(entity_types) - len(valid),
+                          "upper_entity": sum(1 for t in entity_types if uppers.get(t) == "entity")}
         parents_text = "\n".join(
             f"- {upper}: {', '.join(t for t in entity_types if uppers.get(t) == upper)}"
             for upper in dict.fromkeys(uppers[t] for t in entity_types)
@@ -661,29 +800,17 @@ def suggest(client: ChatClient, docs: list[str], *, domain: str | None = None, e
     model: dict[str, Any] = {}
     if entity_types:
         typed = "\n".join(f"- {t} (parent: {parent_types.get(t, 'entity')})" for t in entity_types)
-        try:
-            progress("definitions")
-            raw_defs = client.chat(prompts.TYPE_DEFINITIONS_PROMPT.format(
-                persona=persona, domain=domain, entity_types=typed, input_text=joined), max_tokens=4096,
-                validate=lambda t: bool(normalize_definitions(parse_json_object(t), entity_types)[0]))
-            type_definitions, type_scopes = normalize_definitions(parse_json_object(raw_defs), entity_types)
-        except (LLMInputBudgetExceeded, LLMInterrupted):
-            raise
-        except Exception as exc:
-            print(f"[schema] type definitions call failed: {exc!r}", flush=True)
-        try:
-            progress("profile")
-            raw_profile = client.chat(prompts.PROFILE_PROMPT.format(
-                persona=persona, domain=domain, entity_types=typed,
-                predicates=("\n".join(f"- {p['name']}: {p.get('description') or ''}" for p in predicates) or "- (none)")
-                + _prior_profile_text(prior),
-                input_text=joined), max_tokens=1024,
-                validate=lambda t: "axis" in parse_json_object(t))
-            profile = normalize_profile_suggestion(parse_json_object(raw_profile), entity_types=entity_types, predicates=predicates)
-        except (LLMInputBudgetExceeded, LLMInterrupted):
-            raise
-        except Exception as exc:
-            print(f"[schema] profile call failed: {exc!r}", flush=True)
+        # B1: both steps must give a complete answer, on a bounded part of the sample; LabelInductionIncomplete
+        # otherwise, and no version is made
+        progress("definitions")
+        type_definitions, type_scopes = induce_definitions(client, docs, persona=persona, domain=domain,
+                                                           entity_types=entity_types, parent_types=parent_types)
+        progress("profile")
+        profile = induce_profile(
+            client, docs, persona=persona, domain=domain, typed=typed,
+            predicates_text=("\n".join(f"- {p['name']}: {p.get('description') or ''}" for p in predicates) or "- (none)")
+            + _prior_profile_text(prior),
+            entity_types=entity_types, predicates=predicates)
         from .schema_reuse import reuse_supported_model
 
         def finish_proposal(names, parents):
@@ -710,6 +837,27 @@ def suggest(client: ChatClient, docs: list[str], *, domain: str | None = None, e
             model, warnings, guard = finish_proposal(kept, flat)
         if warnings:
             print(f"[schema] normalized with warnings: {warnings}", flush=True)
+        # R1: induced composition predicates take any type at either end (ontology.widen_composition)
+        from ..ontology import add_structural_predicates, widen_composition
+
+        widened = widen_composition(model)
+        if widened:
+            guard = {**guard, "widened_composition": widened}
+        # A new version gets the structural predicates it lacks (based_on, part_of, has_part): only here, at induction,
+        # before the examples are made with the version's predicates; a stored or uploaded version is never topped up
+        add_structural_predicates(model)
+        # Types kept from the version in effect (source-supported, schema_reuse) come with that version's definition,
+        # which a version made before definitions were checked does not have: they are defined here like the rest
+        undefined = [t["name"] for t in model.get("types") or [] if not t.get("abstract") and not str(t.get("description") or "").strip()]
+        if undefined:
+            parents = {t["name"]: t.get("is_a") or "entity" for t in model.get("types") or []}
+            more, more_scopes = induce_definitions(client, docs, persona=persona, domain=domain, entity_types=undefined,
+                                                   parent_types=parents)
+            for t in model["types"]:
+                if t["name"] in more:
+                    t["description"] = more[t["name"]]
+                    if more_scopes.get(t["name"]) and not t.get("scope"):
+                        t["scope"] = more_scopes[t["name"]]
         if examples:
             from .extract import ExtractionSchema
 
@@ -720,7 +868,7 @@ def suggest(client: ChatClient, docs: list[str], *, domain: str | None = None, e
         "domain": domain, "language": language, "persona": persona,
         "model": model,
         "examples": example_text, "example_stats": example_stats,
-        "guard": guard,
+        "guard": guard, "parent_mapping": parent_mapping,
     }
 
 

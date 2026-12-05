@@ -6,7 +6,8 @@
 · 关系:受控谓词有方向(HAS_PIN 是 A → B),兜底谓词 related_to 无向(sorted 端点)。
   同 (源, 目标, 谓词) 合并:strength_sum 求和、evidence = 单元数、描述去重。
 · 过滤:自环、孤儿端点、否定描述(「无明确关系」「no clear relationship」…)。
-· 端点类型门(4.10):谓词允许的端点父类对不符合的标 type_violation,不删。
+· 端点类型门(4.10):谓词允许的端点父类对不符合的标 type_violation,不删;它不再判为待复核、照常可游走,只按
+  quality.violation_weight() 降权(R1,2026-11-26:之前判为待复核,整条边退出游走、PageRank 和主题页)。
 · 权重:degree(无向去重邻居数)、combined_degree、带边权 pagerank、cooccur
   (两端共同出现的单元数)、NPMI(三个概率统一以单元总数为分母、保留负值)、
   最终 weight = 1 + 9 × (a·norm(strength_sum) + b·norm(cooccur) + c·(npmi+1)/2)。
@@ -28,9 +29,10 @@ from collections import Counter
 from typing import Any, Iterable
 
 from . import prompts
-from .quality import relation_qualifier, relation_semantics, traversable_relation
+from .quality import edge_factor, relation_qualifier, relation_semantics, traversable_relation
 from .time_context import time_fields
 from .resolution import is_identifier_like
+from .descriptions import absorb_descriptions, add_description, copy_descriptions, with_also
 from .extract import entity_key, normalize_name
 from .units import UNIT_KINDS, Unit
 
@@ -44,15 +46,19 @@ TYPE_DEMOTE_RATIO = 0.6
 TYPE_DEMOTE_MIN = 5
 
 
-def combine_unit_kind(structural: str | None, llm: str | None) -> str:
-    """Combine structural rules with the model's judgement: boilerplate if either side says so; listing only on the
-    structural rule (the model also calls register bit definition tables and truth tables listing; on kb_003 half
-    of 32 such units were spec tables); otherwise body. A wrong boilerplate call only keeps the unit out of recall
-    seeds and candidates and discounts strength, it deletes no data, so over-flagging is the safer side."""
+def combine_unit_kind(structural: str | None, llm: str | None, *, weak: bool = False, explicit: bool = False) -> str:
+    """Combine structural signals with the model's explicit classification.
+
+    Only structural evidence can mark a listing. A profile heading alone is weak evidence of
+    boilerplate and yields to an explicit body or conclusion verdict. A malformed model verdict
+    defaults to body and cannot override structural evidence.
+    """
     s = str(structural or "body")
     m = str(llm or "body")
     s = s if s in UNIT_KINDS else "body"
     m = m if m in UNIT_KINDS else "body"
+    if s == "boilerplate" and weak and explicit and m in ("body", "conclusion"):
+        return m
     if "boilerplate" in (s, m):
         return "boilerplate"
     if s == "listing":
@@ -119,6 +125,8 @@ def merge_extractions(
     allowed_ends: dict[str, tuple[set[str], set[str]]] | None = None,
     unit_kinds: dict[str, str] | None = None,
     exact_types: dict[str, str] | None = None,
+    rule_unit_kinds: dict[str, str] | None = None,
+    rule_units: Iterable[str] = (),
 ) -> dict[str, Any]:
     """把各单元的抽取结果合成一张图。返回 {"entities": [...], "relations": [...], "stats": {...}}。
 
@@ -137,7 +145,12 @@ def merge_extractions(
     upper_parents:{类型: 上层类};type_parents:{类型: 直接父类}(类型树,端点约束按整条链判);
     unit_kinds:合成后的单元类型(见 combine_unit_kind);没给就用单元自己的结构类型;
     exact_types:规则抽取自己的类型 → 上层类(deterministic.UPPER),只用于规则抽取的实体 —— 模式里同名的类型
-    (产品的 module、报价里的 package)不受它影响。"""
+    (产品的 module、报价里的 package)不受它影响。
+    rule_unit_kinds:结构化 markdown 的单元里,规则补进来的记录(rule_record)用的单元类型(F19):照旧按没有模型判断时
+    的算法,模型把这个单元判成样板,规则的文档实体和引用边不跟着变成样板。规则记录和模型记录各按自己的名字定键、
+    找关系端点;模型的提及正好落在规则实体的键上时并进去,但不参与定类型(见 ruled)。
+    rule_units:只走规则的单元(代码、配置),它们的边和结构化 markdown 补进来的规则边一样是规则的边(rule_edge):
+    按来源豁免端点检查和硬约束,而不是按两端是不是规则实体推断(2026-12-02 联合审核第 7 项)。"""
     from ..ontology import DEFAULT_SCOPE, UPPER_CLASSES, type_paths, upper_of_name
 
     allowed_ends = allowed_ends or {}
@@ -167,19 +180,60 @@ def merge_extractions(
 
     exact_upper = {str(t).casefold(): str(u) for t, u in (exact_types or {}).items()}
 
+    def exact_key(e: dict[str, Any], unit: Unit) -> tuple[str, str]:
+        """规则抽取的实体:按自己的类型定作用域;跨文件引用的实体属于被引用的那份文件。(键, 作用域 doc_id 或 "")。"""
+        name, etype = str(e.get("name") or ""), str(e.get("type") or "")
+        base = entity_key(name)
+        scope_doc = str(e.get("scope_doc") or "") or unit.doc_id
+        up = exact_upper.get(etype.casefold()) or upper_for(etype)
+        if base and (DEFAULT_SCOPE.get(up, "global") == "document" or symbol_like_name(name)):
+            return scoped_key(base, scope_doc), scope_doc
+        return base, ""
+
+    # F19: in structured markdown the model reads the body and the rules add their records (rule_record: the
+    # document entity, the files it references). Each origin keys its names as it did in a row of its own, and each
+    # resolves its relations against its own names: in one table, a name the model keyed per document (a workflow,
+    # an undated meeting) and the rules keyed globally had two keys, turned ambiguous and lost every edge naming it.
+    # Where the model's own key is the rule's key (the same node anyway), the model's mention in that document joins
+    # it and the title keeps the rule's spelling. Who types the node then depends on what the rule knows: a skill is
+    # a skill, and the model's reading does not vote (voting, it retyped skills as concepts); a rule entity typed only
+    # as some document (readme, instructions, document: the title of a README, a note, the minutes of a meeting)
+    # names whatever the title names, so the model's reading types it and the rule's type is the fallback (typed
+    # "document", the product of a README and a dated meeting lost their subject pages, and their edges were checked
+    # against a document); that is the document's own entity only, not the files it references (document_title).
+    # The rules' references edges carry no endpoint flag (rule_edge below). Where the keys differ the nodes stay
+    # apart -- joined, recurring notes sharing a title pooled every meeting's content on the rules' one global node
+    # (2026-12-02 reviews, four rounds)
+    def rule_document(e: dict[str, Any]) -> bool:
+        """The rules' entity of the document itself (not a file it references), typed only as some document."""
+        etype = str(e.get("type") or "")
+        return bool(e.get("rule_record") and e.get("document_title")) and \
+            (exact_upper.get(etype.casefold()) or upper_for(etype)) == "document"
+
+    ruled: dict[str, dict[str, tuple[str, bool]]] = {}  # doc_id -> base -> (the rule's key, typed only as a document)
+    for unit in units:
+        for e in (extractions.get(unit.unit_id) or {}).get("entities") or []:
+            base = entity_key(str(e.get("name") or "")) if e.get("rule_record") else ""
+            if base:
+                ruled.setdefault(unit.doc_id, {}).setdefault(base, (exact_key(e, unit)[0], rule_document(e)))
+
     kind_of = {u.unit_id: str((unit_kinds or {}).get(u.unit_id) or u.kind or "body") for u in units}
+    rule_unit_ids = {str(u) for u in rule_units}
     entities: dict[str, dict[str, Any]] = {}
     relations: dict[tuple[str, str, str], dict[str, Any]] = {}
     stats: Counter = Counter({k: 0 for k in (
         "units_without_extraction", "self_loops_dropped", "negated_dropped", "orphan_dropped",
-        "schema_drift_types", "schema_drift_predicates", "type_violations",
+        "schema_drift_types", "schema_drift_predicates", "type_violations", "type_violations_walked",
         "boilerplate_units", "listing_units", "boilerplate_relations", "boilerplate_entities",
         "value_entities_dropped", "value_relations_folded", "reference_entities", "reference_relations",
         "combined_names_split", "demoted_types", "homonyms_split")})
     unit_order = {u.unit_id: u.order for u in units}
     # Source label of each description (file name + axis value): the summary prompt gets JSON lines, and claims
     # from different sources / times must be attributed side by side
-    source_of = {u.unit_id: {"source": (u.rel_path or u.doc_id).rsplit("/", 1)[-1], "when": str(getattr(u, "axis", "") or "")}
+    # "source" is the label a summary shows (the file name), "rel_path" the document's path, which the corrections'
+    # documents rules are matched by: matching them by the file name made every rule with a folder miss (C8(c))
+    source_of = {u.unit_id: {"source": (u.rel_path or u.doc_id).rsplit("/", 1)[-1], "rel_path": str(u.rel_path or ""),
+                             "when": str(getattr(u, "axis", "") or "")}
                  for u in units}
     for kind in kind_of.values():
         if kind == "boilerplate":
@@ -188,11 +242,17 @@ def merge_extractions(
             stats["listing_units"] += 1
 
     # ── 第一遍:收齐每个名字的提及(模型抽取的按名字分组;规则抽取的各自定键)──
+    # F19: a name the rules give in some documents is keyed elsewhere by the mentions outside those documents, as
+    # before their bodies were read: a skill's own body typing its name as a workflow made every other document key
+    # the name per document, and their edges about the skill no longer reached it (2026-12-02 reviews, round 3)
+    rule_docs: dict[str, set[str]] = {}
+    for doc_id, names in ruled.items():
+        for base in names:
+            rule_docs.setdefault(base, set()).add(doc_id)
     present: list[tuple[Unit, dict[str, Any]]] = []
-    votes: dict[str, Counter] = {}
-    surfaces: dict[str, Counter] = {}
-    upper_docs: dict[str, dict[str, set[str]]] = {}
-    doc_dates: dict[str, set[str]] = {}         # 名字 → 提到它的文档的日期(判不带日期的事件是不是同名的几次)
+    # (votes, surfaces, upper_docs, doc_dates): every model mention, and for the names in rule_docs the ones outside
+    every: tuple[dict[str, Counter], dict[str, Counter], dict[str, dict[str, set[str]]], dict[str, set[str]]] = ({}, {}, {}, {})
+    outside: tuple[dict[str, Counter], dict[str, Counter], dict[str, dict[str, set[str]]], dict[str, set[str]]] = ({}, {}, {}, {})
     for unit in units:
         result = extractions.get(unit.unit_id)
         if not result:
@@ -206,53 +266,68 @@ def merge_extractions(
             if not base:
                 continue
             n = int(e.get("mentions") or 1)
-            surfaces.setdefault(base, Counter())[normalize_name(str(e.get("name") or ""))] += n
-            if getattr(unit, "doc_date", ""):
-                doc_dates.setdefault(base, set()).add(str(unit.doc_date))
-            for t, c in (e.get("types") or {str(e.get("type") or ""): 1}).items():
-                if t:
-                    votes.setdefault(base, Counter())[str(t)] += int(c) if e.get("types") else n
-                    upper_docs.setdefault(base, {}).setdefault(upper_for(str(t)), set()).add(unit.doc_id)
+            for votes, surfaces, upper_docs, doc_dates in ([every, outside] if base in rule_docs and unit.doc_id not in rule_docs[base]
+                                                          else [every]):
+                surfaces.setdefault(base, Counter())[normalize_name(str(e.get("name") or ""))] += n
+                # 名字 → 提到它的文档的日期(判不带日期的事件是不是同名的几次)
+                if getattr(unit, "doc_date", ""):
+                    doc_dates.setdefault(base, set()).add(str(unit.doc_date))
+                for t, c in (e.get("types") or {str(e.get("type") or ""): 1}).items():
+                    if t:
+                        votes.setdefault(base, Counter())[str(t)] += int(c) if e.get("types") else n
+                        upper_docs.setdefault(base, {}).setdefault(upper_for(str(t)), set()).add(unit.doc_id)
 
-    decided: dict[str, dict[str, Any]] = {}
-    for base, counter in votes.items():
-        etype = _majority(counter, known_types)
-        upper = upper_for(etype)
-        name = surfaces[base].most_common(1)[0][0] if surfaces.get(base) else base     # 符号名的判定看写法(AA 全局、aa 文档内)
-        scope = "document" if symbol_like_name(name) else scope_for(etype)
-        if upper == "event":
-            if _DATED_NAME_RE.search(name):
-                scope = "global"
-            elif len(doc_dates.get(base, ())) > 1:
-                scope = "document"
-        split: set[str] = set()
-        if scope == "global":
-            total = sum(counter.values()) or 1
-            by_group: Counter = Counter()
-            first_upper: dict[str, str] = {}
-            for t, c in counter.most_common():
-                up = upper_for(t)
-                by_group[UPPER_GROUP.get(up, up)] += c
-                first_upper.setdefault(UPPER_GROUP.get(up, up), up)
-            own = UPPER_GROUP.get(upper, upper)
-            for group, c in by_group.items():
-                up = first_upper[group]
-                docs = set().union(*(upper_docs.get(base, {}).get(u, set()) for u in UPPER_GROUP_MEMBERS.get(group, (group,))))
-                if group != own and c / total >= UPPER_SPLIT_MIN_SHARE and len(docs) >= UPPER_SPLIT_MIN_DOCS:
-                    split.add(up)
-        if split:
-            stats["homonyms_split"] += len(split)
-        decided[base] = {"scope": scope, "upper": upper, "split": split}
+    def decide(book) -> dict[str, dict[str, Any]]:
+        votes, surfaces, upper_docs, doc_dates = book
+        decided: dict[str, dict[str, Any]] = {}
+        for base, counter in votes.items():
+            etype = _majority(counter, known_types)
+            upper = upper_for(etype)
+            name = surfaces[base].most_common(1)[0][0] if surfaces.get(base) else base     # 符号名的判定看写法(AA 全局、aa 文档内)
+            scope = "document" if symbol_like_name(name) else scope_for(etype)
+            if upper == "event":
+                if _DATED_NAME_RE.search(name):
+                    scope = "global"
+                elif len(doc_dates.get(base, ())) > 1:
+                    scope = "document"
+            split: set[str] = set()
+            if scope == "global":
+                total = sum(counter.values()) or 1
+                by_group: Counter = Counter()
+                first_upper: dict[str, str] = {}
+                for t, c in counter.most_common():
+                    up = upper_for(t)
+                    by_group[UPPER_GROUP.get(up, up)] += c
+                    first_upper.setdefault(UPPER_GROUP.get(up, up), up)
+                own = UPPER_GROUP.get(upper, upper)
+                for group, c in by_group.items():
+                    up = first_upper[group]
+                    docs = set().union(*(upper_docs.get(base, {}).get(u, set()) for u in UPPER_GROUP_MEMBERS.get(group, (group,))))
+                    if group != own and c / total >= UPPER_SPLIT_MIN_SHARE and len(docs) >= UPPER_SPLIT_MIN_DOCS:
+                        split.add(up)
+            decided[base] = {"scope": scope, "upper": upper, "split": split}
+        return decided
+
+    decided = decide(every)
+    decided_outside = decide(outside)
+
+    def split_of(base: str, d: dict[str, Any]) -> set[str]:
+        """Homonym splits of a name the rules give somewhere are decided once for every document: outside the rule
+        documents when there are mentions outside, over every mention when there are none (no outside key to
+        disagree with). Decided twice, one reading of the name landed on two nodes (2026-12-02 reviews, rounds 4-5)."""
+        return decided_outside[base]["split"] if base in rule_docs and base in decided_outside else d["split"]
+
+    stats["homonyms_split"] += sum(len(split_of(base, d)) for base, d in decided.items())
 
     def key_for(base: str, etype: str, doc_id: str) -> tuple[str, str]:
         """(键, 作用域 doc_id 或 "")。"""
-        d = decided.get(base)
+        d = decided_outside.get(base) if base in rule_docs and doc_id not in rule_docs[base] else decided.get(base)
         if d is None:
             return base, ""
         if d["scope"] == "document":
             return scoped_key(base, doc_id), doc_id
         up = upper_for(etype) if etype else d["upper"]
-        for other in d["split"]:
+        for other in split_of(base, d):
             if UPPER_GROUP.get(up, up) == UPPER_GROUP.get(other, other):
                 return f"{base}{UPPER_KEY_SEPARATOR}{other}", ""
         return base, ""
@@ -260,9 +335,10 @@ def merge_extractions(
     # ── 第二遍:按定好的键合并 ──
     for unit, result in present:
         kind = kind_of.get(unit.unit_id, "body")
-        # Keys (with scope) of this unit's names; relation endpoints use the same table so both sides agree on keys
-        keys_in_unit: dict[str, str] = {}
-        ambiguous_keys: set[str] = set()
+        rule_kind = str((rule_unit_kinds or {}).get(unit.unit_id) or kind)
+        # Keys (with scope) of this unit's names; relation endpoints use the same table so both sides agree on keys.
+        # The rule records added to structured markdown keep a table of their own (see `ruled` above)
+        tables: dict[bool, tuple[dict[str, str], set[str]]] = {False: ({}, set()), True: ({}, set())}
         refs_in_unit: dict[tuple[str, str], str] = {}
         for e in result.get("entities") or []:
             # Keys are recomputed from the name rather than read from the stored extraction: once the
@@ -271,19 +347,19 @@ def merge_extractions(
             name = str(e.get("name") or "")
             etype = str(e.get("type") or "")
             base = entity_key(name)
+            keys_in_unit, ambiguous_keys = tables[bool(e.get("rule_record"))]
+            joins, rule_as = False, None
             if e.get("exact"):
-                # 规则抽取:按自己的类型定作用域;跨文件引用的实体属于被引用的那份文件
-                scope_doc = str(e.get("scope_doc") or "") or unit.doc_id
-                up = exact_upper.get(etype.casefold()) or upper_for(etype)
-                if base and (DEFAULT_SCOPE.get(up, "global") == "document" or symbol_like_name(name)):
-                    key, scope = scoped_key(base, scope_doc), scope_doc
-                else:
-                    key, scope = base, ""
+                key, scope = exact_key(e, unit)
             elif base and e.get("identity"):
                 # 表格里同名不同编号的行(两个叫张三的员工):按编号各成一个节点,只写名字的提及不并进任何一个
                 key, scope = f"{base}{UPPER_KEY_SEPARATOR}{e['identity']}", ""
             elif base:
                 key, scope = key_for(base, etype, unit.doc_id)
+                rule_as = ruled.get(unit.doc_id, {}).get(base)
+                joins = bool(rule_as) and rule_as[0] == key
+                if joins:
+                    stats["rule_mentions_joined"] += 1
             else:
                 key, scope = str(e.get("key") or ""), ""
             if not key:
@@ -299,9 +375,12 @@ def merge_extractions(
                     "key": key, "surface": Counter(), "types": Counter(), "descriptions": [], "description_sources": [],
                     "frequency": 0, "unit_ids": [], "doc_ids": [], "kinds": Counter(), "scope": scope,
                     "exact": False, "aliases": [], "kind_votes": Counter(), "external_ids": [],
+                    "fallback_types": Counter(), "exact_types": set(), "titled": False, "_desc_at": {},
                 }
             if e.get("exact"):
                 slot["exact"] = True
+            if e.get("rule_record") and e.get("document_title"):
+                slot["titled"] = True
             for a in e.get("aliases") or []:
                 a = normalize_name(str(a))
                 if a and a not in slot["aliases"]:
@@ -309,19 +388,28 @@ def merge_extractions(
             for x in e.get("external_ids") or []:
                 if isinstance(x, dict) and x.get("value") and x not in slot["external_ids"]:
                     slot["external_ids"].append({"scheme": str(x.get("scheme") or ""), "value": str(x["value"])})
-            slot["kinds"][kind] += 1
-            slot["surface"][normalize_name(name)] += int(e.get("mentions") or 1)
-            for t, n in (e.get("types") or {etype: 1}).items():
-                if t:
-                    slot["types"][str(t)] += int(n)
-            ek = str(e.get("kind") or "").strip().lower()
-            if ek in ENTITY_KINDS:
-                slot["kind_votes"][ek] += int(e.get("mentions") or 1)
+            slot["kinds"][rule_kind if e.get("rule_record") else kind] += 1
+            if joins:
+                # the title keeps the rule's spelling; the model's stays an alias
+                if normalize_name(name) not in slot["aliases"]:
+                    slot["aliases"].append(normalize_name(name))
+            else:
+                slot["surface"][normalize_name(name)] += int(e.get("mentions") or 1)
+            if not joins or rule_as[1]:
+                # a rule entity typed only as a document votes as the fallback (see `ruled` above)
+                votes = slot["fallback_types"] if rule_document(e) else slot["types"]
+                for t, n in (e.get("types") or {etype: 1}).items():
+                    if t:
+                        votes[str(t)] += int(n)
+                        if e.get("exact"):
+                            slot["exact_types"].add(str(t).casefold())
+                ek = str(e.get("kind") or "").strip().lower()
+                if ek in ENTITY_KINDS:
+                    slot["kind_votes"][ek] += int(e.get("mentions") or 1)
             for d in e.get("descriptions") or ([e["description"]] if e.get("description") else []):
                 d = str(d).strip()
-                if d and d not in slot["descriptions"]:
-                    slot["descriptions"].append(d)
-                    slot["description_sources"].append(dict(source_of.get(unit.unit_id) or {}))
+                if d:
+                    add_description(slot, d, source_of.get(unit.unit_id) or {}, at=slot["_desc_at"])
             slot["frequency"] += int(e.get("mentions") or 1)
             if unit.unit_id not in slot["unit_ids"]:
                 slot["unit_ids"].append(unit.unit_id)
@@ -329,13 +417,16 @@ def merge_extractions(
                 slot["doc_ids"].append(unit.doc_id)
         for r in result.get("relations") or []:
             sb, tb = entity_key(str(r.get("source") or "")), entity_key(str(r.get("target") or ""))
+            own = bool(r.get("rule_record"))
+            keys_in_unit, ambiguous_keys = tables[own]
             def endpoint(base, field):
                 ref = str(r.get(field + "_ref") or "")
                 if ref:
                     return refs_in_unit.get((base, ref), "")
                 if base in ambiguous_keys:
                     return ""  # An ambiguous name is not an identity.
-                return keys_in_unit.get(base) or (key_for(base, "", unit.doc_id)[0] if base else "") or str(r.get(field + "_key") or "")
+                return (keys_in_unit.get(base) or ((ruled.get(unit.doc_id, {}).get(base) or ("",))[0] if own else "")
+                        or (key_for(base, "", unit.doc_id)[0] if base else "") or str(r.get(field + "_key") or ""))
             sk, tk = endpoint(sb, "source"), endpoint(tb, "target")
             predicate = str(r.get("predicate") or prompts.DEFAULT_PREDICATE)
             if not sk or not tk:
@@ -359,9 +450,13 @@ def merge_extractions(
                     "directed": predicate != prompts.DEFAULT_PREDICATE,
                     "descriptions": [], "description_sources": [], "strength_sum": 0.0, "evidence": 0, "unit_ids": [],
                     "predicate_raw": Counter(), "kinds": Counter(), "doc_ids": [], "periods": Counter(),
+                    "rule_given": False, "_desc_at": {},
                 }
-            slot["kinds"][kind] += 1
-            slot["strength_sum"] += float(r.get("strength") or 1.0) * UNIT_KIND_STRENGTH.get(kind, 1.0)
+            rkind = rule_kind if r.get("rule_record") else kind
+            if r.get("rule_record") or unit.unit_id in rule_unit_ids:
+                slot["rule_given"] = True
+            slot["kinds"][rkind] += 1
+            slot["strength_sum"] += float(r.get("strength") or 1.0) * UNIT_KIND_STRENGTH.get(rkind, 1.0)
             if unit.unit_id not in slot["unit_ids"]:
                 slot["unit_ids"].append(unit.unit_id)
                 slot["evidence"] += 1
@@ -373,9 +468,7 @@ def merge_extractions(
             if r.get("valid_from") or r.get("valid_until"):
                 slot["periods"][(str(r.get("valid_from") or ""), str(r.get("valid_until") or ""))] += 1
             for d in descriptions:
-                if d not in slot["descriptions"]:
-                    slot["descriptions"].append(d)
-                    slot["description_sources"].append(dict(source_of.get(unit.unit_id) or {}))
+                add_description(slot, d, source_of.get(unit.unit_id) or {}, at=slot["_desc_at"])
 
     # Orphan edges: an endpoint never appeared as an entity
     kept: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -388,7 +481,10 @@ def merge_extractions(
     entity_rows: list[dict[str, Any]] = []
     for key, slot in entities.items():
         title = slot["surface"].most_common(1)[0][0] if slot["surface"] else key
-        etype = _majority(slot["types"], known_types)
+        # the rule's own type is the fallback while no vote names a known type (an off-schema reading does not beat it)
+        typed = slot["types"] if (not slot["fallback_types"]
+                                  or any(str(x).casefold() in known_types for x in slot["types"])) else slot["fallback_types"]
+        etype = _majority(typed, known_types)
         if etype and etype.casefold() not in known_types and known_types:
             stats["schema_drift_types"] += 1
         kinds = slot["kinds"]
@@ -396,7 +492,11 @@ def merge_extractions(
         if boilerplate_only:
             stats["boilerplate_entities"] += 1
         kv = slot["kind_votes"]
-        if slot.get("exact") and etype.casefold() in exact_upper:
+        if slot.get("exact") and etype.casefold() in exact_upper and (etype.casefold() in slot["exact_types"]
+                                                                       or not slot["titled"]):
+            # the rule route's parent for a type the rules gave; on a document's own node of structured markdown, a
+            # model's type of the same name keeps the label set's (code and configuration nodes, referenced or not,
+            # are as they were)
             upper, tpath = exact_upper[etype.casefold()], [etype.casefold(), exact_upper[etype.casefold()]]
         else:
             upper, tpath = (upper_for(etype), path_for(etype)) if etype else ("entity", ["entity"])
@@ -409,6 +509,7 @@ def merge_extractions(
             "kind": "class" if kv and kv.get("class", 0) > kv.get("instance", 0) else "instance",
             "external_ids": slot["external_ids"],
             "descriptions": slot["descriptions"], "description_sources": slot["description_sources"], "description": "",
+            **with_also(slot),
             "frequency": int(slot["frequency"]),
             "unit_ids": sorted(slot["unit_ids"], key=lambda u: unit_order.get(u, 0)),
             "doc_ids": slot["doc_ids"],
@@ -424,14 +525,12 @@ def merge_extractions(
     relation_rows: list[dict[str, Any]] = []
     for rel in kept.values():
         src, tgt = by_key[rel["source_key"]], by_key[rel["target_key"]]
-        violation = False
-        ends = allowed_ends.get(rel["predicate"])
-        if ends is not None:
-            src_ok = not ends[0] or "*" in ends[0] or any(t in ends[0] for t in src["type_path"])
-            tgt_ok = not ends[1] or "*" in ends[1] or any(t in ends[1] for t in tgt["type_path"])
-            violation = not (src_ok and tgt_ok)
-            if violation:
-                stats["type_violations"] += 1
+        # an edge the rules read (code, configuration, a file reference in structured markdown) is no type guess,
+        # whoever else states it too: its ends may be whatever the model's reading made the entities (F19)
+        rule_edge = bool(rel["rule_given"])
+        violation = False if rule_edge else endpoint_violation(rel["predicate"], src["type_path"], tgt["type_path"], allowed_ends)
+        if violation:
+            stats["type_violations"] += 1
         raw = rel["predicate_raw"]
         if rel["predicate"] == prompts.DEFAULT_PREDICATE and any(k != prompts.DEFAULT_PREDICATE for k in raw):
             stats["schema_drift_predicates"] += 1
@@ -447,12 +546,14 @@ def merge_extractions(
             **relation_semantics(rel),
             **time_fields(rel),
             "descriptions": rel["descriptions"], "description_sources": rel["description_sources"], "description": "",
+            **with_also(rel),
             "strength_sum": round(float(rel["strength_sum"]), 3), "evidence": int(rel["evidence"]),
             "unit_ids": sorted(rel["unit_ids"], key=lambda u: unit_order.get(u, 0)),
             "doc_ids": list(rel["doc_ids"]),
             # 关系的时间(方案附录第 3 条):原文写明的起止(抽取时按文档日期换算过);观察时间在 temporal 阶段按文档补
             "valid_from": period[0], "valid_until": period[1],
             "type_violation": violation,
+            **({"rule_edge": True} if rule_edge else {}),
             "predicate_raw": _majority(raw) if raw else "",
             "boilerplate": boilerplate_only,
             "reference": False,
@@ -461,6 +562,9 @@ def merge_extractions(
     entity_rows, relation_rows, split = dissolve_combined_names(entity_rows, relation_rows)
     stats["combined_names_split"] = split
     entity_rows, relation_rows, admit_stats = admit_entities(entity_rows, relation_rows)
+    # R1: violating edges that are walked now (affirmed, actual, unconditional, not to a value node kept unfolded);
+    # they used to be cut out of walks
+    stats["type_violations_walked"] = sum(1 for r in relation_rows if r.get("type_violation") and traversable_relation(r))
     for k, v in admit_stats.items():
         if not str(k).startswith("_"):
             stats[k] += int(v)
@@ -494,6 +598,69 @@ def _linkable_id(value: str) -> bool:
     """能拿来对正文提及的外部编号:带数字,且带字母或至少四位(R04、F12、CUST-0091、10086);纯短数字不认。"""
     v = str(value or "").strip()
     return 2 <= len(v) <= 40 and any(ch.isdigit() for ch in v) and (any(ch.isalpha() for ch in v) or len(v) >= 4)
+
+
+def endpoint_violation(predicate: str, source_path: Any, target_path: Any,
+                       allowed_ends: dict[str, tuple[set[str], set[str]]]) -> bool:
+    """Whether an edge's endpoint types (type chains, casefolded) fall outside the parents its predicate allows."""
+    ends = allowed_ends.get(predicate)
+    if ends is None:
+        return False
+    src_ok = not ends[0] or "*" in ends[0] or any(t in ends[0] for t in source_path)
+    tgt_ok = not ends[1] or "*" in ends[1] or any(t in ends[1] for t in target_path)
+    return not (src_ok and tgt_ok)
+
+
+def recheck_endpoint_types(relations: list[dict[str, Any]], entities: list[dict[str, Any]],
+                           allowed_ends: dict[str, tuple[set[str], set[str]]]) -> int:
+    """Relations at an entity whose type a correction set are checked again against the corrected type: an edge
+    flagged because the extraction got an endpoint's type wrong is no violation once that type is corrected, and an
+    edge the corrected type does not fit is one. The rules' own edges of structured markdown (rule_edge) carry no
+    flag (F19). Returns how many flags changed."""
+    by_key = {e["key"]: e for e in entities}
+    corrected = {k for k, e in by_key.items() if e.get("type_corrected")}
+    changed = 0
+    for r in relations if corrected else ():
+        if r.get("rule_edge") or (r.get("source_key") not in corrected and r.get("target_key") not in corrected):
+            continue
+        src, tgt = by_key.get(r.get("source_key")), by_key.get(r.get("target_key"))
+        if src is None or tgt is None:
+            continue
+        flag = endpoint_violation(str(r.get("predicate") or ""), src.get("type_path") or [], tgt.get("type_path") or [],
+                                  allowed_ends)
+        if bool(r.get("type_violation")) != flag:
+            r["type_violation"] = flag
+            changed += 1
+    return changed
+
+
+def exclude_hard_violations(relations: list[dict[str, Any]], entities: list[dict[str, Any]],
+                            allowed_ends: dict[str, tuple[set[str], set[str]]], hard: set[str],
+                            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Edges of a predicate with a hard endpoint constraint, checked against the final types of their ends (after
+    resolution and corrections: a correct edge whose endpoint type the extraction got wrong stays once a correction
+    sets that type). An edge outside the constraint leaves the graph and is kept beside it with the reason and the
+    endpoint types it had, for review; the extraction itself stays in the cache. An edge the rules read (rule_edge:
+    code, configuration, a file reference in structured markdown) is kept whatever its ends became; every other edge
+    is checked against the label set's ends, between rule entities too -- inferred from the ends, the rule route's
+    exemption reached a model's edge between two skills (2026-12-02 joint review, item 7). A rule edge a person
+    turned is no longer one and is checked like the others. Returns (kept, excluded)."""
+    if not hard:
+        return relations, []
+    by_key = {e["key"]: e for e in entities}
+    kept, excluded = [], []
+    for r in relations:
+        predicate = str(r.get("predicate") or "")
+        src, tgt = by_key.get(r.get("source_key")), by_key.get(r.get("target_key"))
+        if predicate in hard and src is not None and tgt is not None and not r.get("rule_edge"):
+            if endpoint_violation(predicate, src.get("type_path") or [], tgt.get("type_path") or [], allowed_ends):
+                excluded.append({**r, "type_violation": True, "excluded": {
+                    "reason": "endpoint_types", "source_type": str(src.get("type") or ""),
+                    "target_type": str(tgt.get("type") or "")}})
+                continue
+            r["type_violation"] = False
+        kept.append(r)
+    return kept, excluded
 
 
 def link_external_ids(entities: list[dict[str, Any]], relations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
@@ -635,6 +802,7 @@ def endpoint_observation(relations: list[dict[str, Any]], entities: list[dict[st
     """Record endpoint usage and violations without changing assertions or ontology constraints. Frequent pairs are suggestions for schema review."""
     parent_of = _parent_of(entities)
     pairs: dict[str, Counter] = {}
+    outside: dict[str, Counter] = {}
     edges: Counter = Counter()
     violations: Counter = Counter()
     for r in relations:
@@ -642,14 +810,18 @@ def endpoint_observation(relations: list[dict[str, Any]], entities: list[dict[st
             continue
         pred = str(r.get("predicate") or prompts.DEFAULT_PREDICATE)
         edges[pred] += 1
+        pair = f"{parent_of.get(r['source_key'], '-')}->{parent_of.get(r['target_key'], '-')}"
         if r.get("type_violation"):
             violations[pred] += 1
-        pairs.setdefault(pred, Counter())[f"{parent_of.get(r['source_key'], '-')}->{parent_of.get(r['target_key'], '-')}"] += 1
+            if pred != prompts.DEFAULT_PREDICATE:
+                outside.setdefault(pred, Counter())[pair] += 1
+        pairs.setdefault(pred, Counter())[pair] += 1
     known = {str(t).casefold() for t in known_types if str(t)}
     type_counts: Counter = Counter(str(e.get("type") or "") for e in entities)
     unknown: Counter = Counter({t: n for t, n in type_counts.items() if known and t and t.casefold() not in known})
+    # Suggest only endpoint pairs outside a predicate's declared range. The fallback has no range.
     suggested: dict[tuple[str, str, str], int] = {}
-    for pred, counter in pairs.items():
+    for pred, counter in outside.items():
         for pair, n in counter.items():
             src, tgt = pair.split("->", 1)
             if "-" in (src, tgt) or n < OBSERVED_PAIR_MIN_EDGES or n / max(1, edges[pred]) < OBSERVED_PAIR_RATIO:
@@ -697,10 +869,60 @@ def predicate_health(relations: list[dict[str, Any]], entities: list[dict[str, A
 
 # ── Entity admission: values and references ─────────────────────────────
 
-_WORD_RE = re.compile(r"[A-Za-z0-9µμ°℃Ω%][A-Za-z0-9µμ°℃Ω%.,\-]*|[\u4e00-\u9fff]+|[×/~～\-–—+±]")
-_VALUE_TOKEN_RE = re.compile(r"^[+\-±~≥≤<>]?\d[\d.,]*(?:[A-Za-zµμ°℃Ω%]{1,3})?$")
-_UNIT_TOKEN_RE = re.compile(r"^[A-Za-zµμ°℃Ω%]{1,3}$")
+# an underscore joins one identifier (item_132612938): it is not a unit word next to a number
+_WORD_RE = re.compile(r"[A-Za-z0-9µμ°℃Ω%][A-Za-z0-9µμ°℃Ω%.,_\-]*|[\u4e00-\u9fff]+|[×/~～\-–—+±]")
+_VALUE_TOKEN_RE = re.compile(r"^[+\-±~≥≤<>]?\d[\d.,]*(?P<unit>[A-Za-zµμ°℃Ω%]{1,6})?$")
 _CJK_SHORT_RE = re.compile(r"^[\u4e00-\u9fff]{1,2}$")
+# F5: what may follow a number as its unit in Chinese (_cjk_unit): numerals and magnitudes, then at most two measure
+# words or characters (量词 and unit words), 余 / 多 before or after, 左右 at the end. A Chinese word outside them keeps
+# the name (10 飞书, 1104 坑), and so do three measure characters, which spell a counted noun (5 个部门, 3 个部分)
+_CJK_MEASURE = (
+    "个只件台套次人名位家所条项篇页章节年月日天周时岁倍元角分秒克米升度吨毫微公里片粒袋滴例剂支瓶盒包张份本册部辆架艘栋层户间双对副根"
+    "块颗枚头匹株棵朵首句段课门场届期轮批组类种回遍趟番阵声步招笔核像素帧斤两亩英寸尺寸码点道题处起宗款封幅则级"
+)
+_CJK_NUMERALS = frozenset("零〇一二三四五六七八九十百千万亿两")
+
+_CJK_MEASURE_WORDS = ("单位", "疗程", "美元", "欧元", "港元", "日元", "英镑", "人民币", "纳米", "微米", "毫米", "厘米", "千米", "英里",
+                      "公斤", "毫克", "微克", "毫升", "平方米", "立方米", "公顷", "摄氏度", "千瓦", "毫安", "赫兹", "兆赫", "字节", "小时", "分钟",
+                      "百分点")
+_MEASURE_WORDS_LONGEST_FIRST = tuple(sorted(_CJK_MEASURE_WORDS, key=len, reverse=True))
+
+
+def _cjk_unit(text: str) -> bool:
+    """A Chinese unit after a number (F5): 个月, 万元, 公里, 个小时, 个百分点, 人次, 20 余年, 3 年多, 3 小时左右. Three
+    measure characters are a counted noun the model named (5 个部门, 3 个部分, 12 项条款): a node, as in the old code,
+    which took at most two characters for a unit. 以上 / 以下 after a unit make a band (65 岁以上, 3 天以上): a name."""
+    body = text[:-2] if text.endswith("左右") else text
+    if body[:1] in ("余", "多"):
+        body = body[1:]
+    if len(body) > 1 and body[-1] in ("余", "多"):
+        body = body[:-1]
+    if not body:
+        return False
+    units = i = 0
+    while i < len(body):
+        word = next((w for w in _MEASURE_WORDS_LONGEST_FIRST if body.startswith(w, i)), None)
+        if word:
+            units, i = units + 1, i + len(word)
+        elif body[i] in _CJK_NUMERALS:
+            i += 1
+        elif body[i] in _CJK_MEASURE:
+            units, i = units + 1, i + 1
+        else:
+            return False
+    return units <= 2
+_LATIN_UNIT_RE = re.compile(r"^[A-Za-zµμ°℃Ω%]{1,3}$")
+# before a number: an approximation, a currency, or a short label (DC 12V, VCC 3.3V, Max 100 mA) when a unit follows
+# English over / under are left out: Under 5, Over 65s name population groups
+_APPROX_RE = re.compile(r"^(?:约|大约|近|将近|超过|逾|达|不到|不足|共|仅|about|approx|approximately|nearly|around|~|≈)$", re.I)
+_SINGLE_LETTER_UNITS = frozenset({"L"})       # litre: the shared table only has it inside compounds (mmol/L)
+# a currency is the one unit written in front of its number (USD 100, ¥ 50, 人民币 50); any other word in front is the
+# name's own word or a label (小米 14, 百度 5, 华为 5)
+_FRONT_CURRENCIES = frozenset({"usd", "rmb", "cny", "eur", "gbp", "jpy", "hkd", "$", "¥", "€", "£",
+                               "人民币", "美元", "欧元", "港元", "日元", "英镑"})
+_NUMBER_THEN_UNIT_RE = re.compile(r"^[+\-±~≥≤<>]?\d[\d.,]*\s*(?P<unit>\S.*)$")
+# up to three words of a label before a value: ALT 35 U/L, LDL-C 2.6 mmol/L, 血糖 5.6 mmol/L
+_LABELLED_VALUE_RE = re.compile(r"^(?:[^\d\s]\S*\s+){1,3}(?P<value>[+\-±~≥≤<>]?\d[\d.,]*\s*\S+)$")
 _CONNECTOR_RE = re.compile(r"^(?:to|至|到|and|或|或者|x|×|/|-|–|—|~|～|\+|±)$", re.IGNORECASE)
 # A reference is a keyword followed by its number. A label that starts with a digit may follow the keyword directly
 # (Figure 5, Table 3.2, 图5); a letter label is one letter plus an optional number (Appendix A, 附录A, Table A1) and,
@@ -709,8 +931,10 @@ _CONNECTOR_RE = re.compile(r"^(?:to|至|到|and|或|或者|x|×|/|-|–|—|~|�
 # sec+urity, rev+iew, "P. Smith", "table tennis".
 _REF_NUMBER = r"\d[\dA-Za-z.\-]*"
 _REF_LETTER = r"[A-Za-z](?:[.\-]?\d[\d.\-]*)?"
+# A page reference is "p." or "pp." and a page number (F6): p50, P0, P1 are not pages (a percentile, priority levels)
 _REFERENCE_RE = re.compile(
-    r"^(?:(?:fig(?:ure)?|table|tab|appendix|chapter|section|sec|page|p|note|footnote|equation|eq)"
+    r"^(?:pp?\.\s*\d[\d\-–]*"
+    r"|(?:fig(?:ure)?|table|tab|appendix|chapter|section|sec|page|note|footnote|equation|eq)"
     rf"(?:\.?\s*{_REF_NUMBER}|(?:\.\s*|\s+){_REF_LETTER})"
     rf"|(?:图|表|附录|章|节|注|公式)\.?\s*(?:{_REF_NUMBER}|{_REF_LETTER})"
     r"|\d{2,4}-\d{3,6}(?:\s*\*?[A-Za-z]{1,2})?"
@@ -719,23 +943,73 @@ _REFERENCE_RE = re.compile(
     re.IGNORECASE)
 
 
+def _unit_like(token: str) -> bool:
+    """A token that can follow a number as its unit (F5): a unit of the shared table (3 mmol/L), Chinese measure and
+    unit characters, or up to three letters (mg, mL, KB, nm, MHz, rpm), as the old rule allowed. A single letter is a
+    unit only as the table writes it, case included (V, A, W, m, g, s, h, B): 5G, 4K and 3D are names."""
+    from ..measure_units import _CANONICAL_UNITS, _UNIT_ALIASES
+
+    text = unicodedata.normalize("NFKC", str(token or "")).strip()
+    if not text:
+        return False
+    if _cjk_unit(text):
+        return True
+    if len(text) == 1:
+        return text in _CANONICAL_UNITS or text in _SINGLE_LETTER_UNITS
+    return bool(_LATIN_UNIT_RE.match(text)) or text in _CANONICAL_UNITS or text.casefold() in _UNIT_ALIASES
+
+
 def is_value_name(title: str) -> bool:
-    """The name is just a value (number + unit / range / organization): 1.3V, 667 MHz, 2.7 V to 3.6 V, 1024 K × 8,
-    65nm. ZK7C4021KV13 is one mixed alphanumeric run, not a value; 361-ball FCBGA has a long letter run, not a
-    value."""
+    """The name is just a value (number + unit / range / organization): 1.3V, 667 MHz, 2.7 V to 3.6 V, 3 mmol/L, 3 个,
+    10 万元. The unit must be one the unit table knows (F5): GPT 4, ISO 9001, MCP 1.0, 5G, Qwen 2.5 and 华为 5 are
+    names (any one to three letters, or any one or two Chinese characters, used to count as a unit), and so are values
+    in a unit the table does not have (65nm, 1024 K × 8): kept as names, which only leaves a node. ZK7C4021KV13 is one
+    mixed alphanumeric run, not a value; 361-ball FCBGA has a long letter run, not a value."""
     text = unicodedata.normalize("NFKC", str(title or "")).strip()
+    whole = _NUMBER_THEN_UNIT_RE.match(text)
+    if whole is None:
+        labelled_value = _LABELLED_VALUE_RE.match(text)    # a measured value under its label (the attribute it fills)
+        whole = _NUMBER_THEN_UNIT_RE.match(labelled_value.group("value")) if labelled_value else None
+    if whole and "/" in whole.group("unit") and _unit_like(whole.group("unit")):
+        return True                                    # a compound unit: 3 mmol/L, 120 mg/dL, ALT 35 U/L
     tokens = _WORD_RE.findall(text)
     if not tokens:
         return False
-    numeric = 0
+    # the word order decides (F5). A value starts with its number, an approximation (约 150, 超过 100) or a currency
+    # (USD 100); a short label before it (DC 12V, VCC 3.3V, Max 100 mA, 约 3 个月) needs a unit after the number. A name
+    # puts its own words first and no unit after: GPT 4, ISO 9001, MCP 1.0, USB 3.0, Qwen 2.5, 华为 5, 小米 14
+    numeric, labelled, unit_seen, per = 0, False, False, False
     for tok in tokens:
-        if _VALUE_TOKEN_RE.match(tok):
+        m = _VALUE_TOKEN_RE.match(tok)
+        if m:
+            if m.group("unit"):
+                if not _unit_like(m.group("unit")):
+                    return False                       # 5G, 4K, 16k: not a unit as written
+                unit_seen = True
             numeric += 1
-        elif _CONNECTOR_RE.match(tok) or _UNIT_TOKEN_RE.match(tok) or _CJK_SHORT_RE.match(tok):
+            per = False
             continue
-        else:
-            return False
-    return numeric >= 1
+        if per:                                        # a rate: a short word after "unit /" (4 帧/决策, 3 元/人)
+            if not (_CJK_SHORT_RE.match(tok) or _LATIN_UNIT_RE.match(tok) or _unit_like(tok)):
+                return False
+            per = False
+            continue
+        if _CONNECTOR_RE.match(tok) or (not numeric and _APPROX_RE.match(tok)):
+            per = tok == "/" and unit_seen
+            continue
+        if numeric and tok in ("以上", "以下", "左右"):
+            continue                                   # after a bare number: 100 以上
+        if not numeric:
+            if tok.casefold() in _FRONT_CURRENCIES:
+                continue                               # a currency in front (USD 100, 人民币 50)
+            if not (_CJK_SHORT_RE.match(tok) or _LATIN_UNIT_RE.match(tok)):
+                return False                           # a longer word before the number: the name itself
+            labelled = True
+            continue
+        if not _unit_like(tok):
+            return False                               # a counted noun stays a name, as before (10 个问题, 21 项守卫回归)
+        unit_seen = True
+    return numeric >= 1 and (unit_seen or not labelled)
 
 
 def is_reference_name(title: str) -> bool:
@@ -755,16 +1029,25 @@ def admit_entities(entities: list[dict[str, Any]], relations: list[dict[str, Any
     for e in entities:
         if e.get("exact"):
             continue           # rule-extracted entities (constant names, version numbers) are real, not values or references
-        if is_value_name(e.get("title") or ""):
+        # a reference first (F5): Rev 2 and Table 3 were values while any three letters counted as a unit
+        if is_reference_name(e.get("title") or ""):
+            e["reference"] = True
+        elif is_value_name(e.get("title") or ""):
             value_keys[e["key"]] = e
             etype = str(e.get("type") or "")
             stats["_values_by_type"][etype] = stats["_values_by_type"].get(etype, 0) + 1
-        elif is_reference_name(e.get("title") or ""):
-            e["reference"] = True
     by_key = {e["key"]: e for e in entities}
-    # Qualified assertions cannot be folded into unconditional owner attributes.
+    # Qualified assertions cannot be folded into unconditional owner attributes. Nor can an edge whose endpoint
+    # types are unverified (R1): it is walked now, but folding deletes the value node and its edges and keeps only
+    # "predicate = value" on the owner, so the value names it would release are left as they are this round (their
+    # folding is replayed separately with F5 first)
+    value_like = set(value_keys)            # before any is protected: every violating edge of a value node is marked
     for r in relations:
-        if not traversable_relation(r):
+        if not traversable_relation(r) or r.get("type_violation"):
+            if r.get("type_violation") and (r["source_key"] in value_like or r["target_key"] in value_like):
+                # kept, but not walked: a shared value node (3.3 V, 500 mg) would join every owner of that value, which
+                # the walk never did while the edge counted as needs_review
+                r["value_edge"] = True
             value_keys.pop(r["source_key"], None)
             value_keys.pop(r["target_key"], None)
     kept_relations: list[dict[str, Any]] = []
@@ -799,12 +1082,41 @@ def admit_entities(entities: list[dict[str, Any]], relations: list[dict[str, Any
     return kept_entities, kept_relations, stats
 
 
+# a lower-case file name with an extension (index.html, sample_data.ipynb), a leading dot before lower case (.venv, not
+# .NET), a call (guard()), an underscore or a backslash, a lower-case kebab or dotted id (hands-on, vendor-v1.5);
+# Node.js and ASP.NET are product names, 阿司匹林（拜阿司匹灵） is a name with its brand
+_PATH_PART_RE = re.compile(r"^[a-z0-9_\-]+\.[a-z0-9]{1,6}$|^\.[a-z]|\w\(\)$|[_\\]|^[a-z][a-z0-9]*(?:[-.][a-z0-9]+)+$")
+
+
+def slash_path_like(title: str) -> bool:
+    """A slash name that may be a path, a namespace or code rather than a list of things (F8): a part with a file
+    extension, a leading dot, brackets or an underscore (index.html, .venv, validate(), sample_data); a lower-case part
+    joined by hyphens or dots (hands-on, vendor-v1.5); a namespace, one plain word followed by names that start
+    with it (Example/Example2-7B, demo/demo_replay.html; GPT-4/GPT-4o is two models); or three or more parts with no
+    space anywhere (a/b/c is a path as often as a list)."""
+    text = unicodedata.normalize("NFKC", str(title or "")).strip()
+    clean = [p.strip() for p in text.split("/")]
+    if any(_PATH_PART_RE.search(p) for p in clean):
+        return True
+    first = clean[0].casefold()
+    # a namespace: the later name goes on from the first one with a digit or a separator (Example2-7B, demo_replay);
+    # HTTPS after HTTP, or "Windows Server" after Windows, is another thing in a list
+    if (len(first) >= 3 and " " not in first and not any(ch.isdigit() for ch in first)
+            and any(len(p) > len(first) and p.casefold().startswith(first) and (p[len(first)].isdigit() or p[len(first)] in "-_.")
+                    for p in clean[1:])):
+        return True
+    # three lower-case Latin parts and no space: a path as often as a list (a/b/c); 高血压/糖尿病/冠心病 and HTTP/HTTPS/FTP
+    # are lists
+    return len(clean) >= 3 and " " not in text and text.isascii() and text == text.lower()
+
+
 def dissolve_combined_names(entities: list[dict[str, Any]], relations: list[dict[str, Any]]
                             ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """同类实体的「A/B」并列名可拆开;类型不同的前缀/名称不能据斜杠推定为并列。
 
     例如组织/产品、作者/作品:把后者的描述和关系复制给前者会制造错误别名。
     不确定的合写名保留,交给后续实体归并判断,不丢掉原始证据。
+    可能是路径或命名空间的名称应当保留。斜线两侧的空格不足以判定是否拆分。
     """
     by_key = {e["key"]: e for e in entities}
     split: dict[str, list[str]] = {}
@@ -818,6 +1130,7 @@ def dissolve_combined_names(entities: list[dict[str, Any]], relations: list[dict
         # 拆成同名异类的那一个(键带 ||上层类)也认:合写名的上层类与它一致时
         keys = [k if k in by_key else f"{k}{UPPER_KEY_SEPARATOR}{e.get('upper')}" for k in keys]
         if (len(parts) >= 2 and all(len(p) >= 3 for p in parts)
+                and not slash_path_like(title)
                 and all(k in by_key and k != e["key"] for k in keys)
                 and all((by_key[k].get("type"), by_key[k].get("upper"), by_key[k].get("scope"))
                         == (e.get("type"), e.get("upper"), e.get("scope")) for k in keys)):
@@ -832,11 +1145,7 @@ def dissolve_combined_names(entities: list[dict[str, Any]], relations: list[dict
                 for item in combined.get(field) or []:
                     if item not in part[field]:
                         part[field].append(item)
-            c_sources = list(combined.get("description_sources") or [])
-            for i, d in enumerate(combined.get("descriptions") or []):
-                if d not in part["descriptions"]:
-                    part["descriptions"].append(d)
-                    part.setdefault("description_sources", []).append(dict(c_sources[i]) if i < len(c_sources) else {})
+            absorb_descriptions(part, combined)
             part["frequency"] = int(part.get("frequency") or 0) + int(combined.get("frequency") or 0)
             if combined.get("title") and combined["title"] not in part.get("aliases", []):
                 part.setdefault("aliases", []).append(str(combined["title"]))
@@ -864,24 +1173,26 @@ def dissolve_combined_names(entities: list[dict[str, Any]], relations: list[dict
                     # after a split-off relation with the same key, its evidence counts all the same
                     slot = merged[key]
                     slot["strength_sum"] = round(float(slot.get("strength_sum") or 0) + float(r.get("strength_sum") or 0), 3)
-                    r_sources = list(r.get("description_sources") or [])
-                    for i, d in enumerate(r.get("descriptions") or []):
-                        if d not in slot["descriptions"]:
-                            slot["descriptions"].append(d)
-                            slot.setdefault("description_sources", []).append(dict(r_sources[i]) if i < len(r_sources) else {})
+                    absorb_descriptions(slot, r)
                     for u in r.get("unit_ids") or []:
                         if u not in slot["unit_ids"]:
                             slot["unit_ids"].append(u)
                     slot["evidence"] = len(slot["unit_ids"])      # evidence = distinct units, the same unit is not counted twice
+                    for d in r.get("doc_ids") or []:
+                        if d not in slot.setdefault("doc_ids", []):
+                            slot["doc_ids"].append(d)       # a document's status reads them: none may be lost
+                    slot["type_violation"] = bool(slot.get("type_violation")) and bool(r.get("type_violation"))
+                    if r.get("rule_edge"):
+                        slot["rule_edge"] = True            # the rules read it, whatever else states it (2026-12-02 review)
                     slot["boilerplate"] = bool(slot.get("boilerplate")) and bool(r.get("boilerplate"))
                     slot["evidence_kind"] = best_kind([slot.get("evidence_kind") or "body", r.get("evidence_kind") or "body"])
                     continue
                 row = dict(r)
                 row["source_key"], row["target_key"] = sk, tk
                 row["source"], row["target"] = title_of.get(sk, row.get("source")), title_of.get(tk, row.get("target"))
-                row["descriptions"] = list(r.get("descriptions") or [])
-                row["description_sources"] = [dict(s) for s in (r.get("description_sources") or [])]
+                copy_descriptions(row, r)
                 row["unit_ids"] = list(r.get("unit_ids") or [])
+                row["doc_ids"] = list(r.get("doc_ids") or [])      # its own list: a merge below appends to it
                 merged[key] = row
                 out.append(row)
     return kept_entities, out, len(split)
@@ -1000,7 +1311,9 @@ def compute_weights(entities: list[dict[str, Any]], relations: list[dict[str, An
         neighbours.setdefault(r["target_key"], set()).add(r["source_key"])
     for e in entities:
         e["degree"] = len(neighbours.get(e["key"], ()))
-    ranks = pagerank(by_key.keys(), ((r["source_key"], r["target_key"], r["strength_sum"]) for r in relations if traversable_relation(r)))
+    # walked edges at their effective weight: a type-violating one counts at violation_weight() (R1)
+    ranks = pagerank(by_key.keys(), ((r["source_key"], r["target_key"], r["strength_sum"] * edge_factor(r))
+                                     for r in relations if traversable_relation(r)))
     max_rank = max(ranks.values(), default=0.0) or 1.0
     for e in entities:
         e["pagerank"] = round(ranks.get(e["key"], 0.0), 8)

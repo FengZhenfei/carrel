@@ -56,7 +56,8 @@ def _record(row, kind):
         if key in data:
             data[key] = sorted(data[key], key=lambda x: json.dumps(x, sort_keys=True))
     data["doc_ids"] = _docs(row)
-    data["unit_ids"] = sorted(set(row.get("unit_ids") or [row.get("unit_id")] or []) - {None, ""})
+    from .governance import source_unit_ids          # a fact's own unit and its evidence units
+    data["unit_ids"] = sorted(source_unit_ids(row))
     return digest(identity), data
 
 

@@ -2,10 +2,33 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
 RELATION_FIELDS = ("polarity", "target_polarity", "modality", "conditions")
+
+# Induced endpoint classes can be too narrow. Keep type-unverified edges traversable with a lower weight.
+VIOLATION_WEIGHT_DEFAULT = 0.5          # trial value, see violation_weight
+
+
+def violation_weight() -> float:
+    """Weight factor of a type-violating edge (KB_GRAPH_VIOLATION_WEIGHT, 0..1, default 0.5). It applies wherever
+    edges are ranked before a per-node cut (the expansion and neighbourhood queries of both stores), to the score an
+    endpoint gets through such an edge, and to PageRank. 0 is the "do not walk" control of the comparison: such
+    edges are then excluded from walks, PageRank and topic-page parts, the old behaviour; they are not multiplied by
+    0, which would still let them fill the per-node quota."""
+    raw = os.getenv("KB_GRAPH_VIOLATION_WEIGHT")
+    try:
+        value = float(raw) if raw not in (None, "") else VIOLATION_WEIGHT_DEFAULT
+    except ValueError:
+        value = VIOLATION_WEIGHT_DEFAULT
+    return min(1.0, max(0.0, value))
+
+
+def edge_factor(row: dict[str, Any]) -> float:
+    """1 for an ordinary edge, violation_weight() for a type-violating one."""
+    return violation_weight() if row.get("type_violation") else 1.0
 
 
 def relation_semantics(row: dict[str, Any]) -> dict[str, Any]:
@@ -44,9 +67,11 @@ def relation_qualifier(row: dict[str, Any]) -> str:
 
 
 def relation_quality(row: dict[str, Any]) -> str:
+    """needs_review: derived edges, conflicting evidence, a review mark, an uncertain polarity or modality. A type
+    violation alone is not one any more (R1): the edge is labelled, down-weighted and walked."""
     sem = relation_semantics(row)
     if (row.get("derived") or row.get("evidence_kind") == "derived"
-            or row.get("type_violation") or row.get("evidence_conflict")
+            or row.get("evidence_conflict")
             or row.get("quality") == "needs_review" or row.get("quality_state") == "needs_review"):
         return "needs_review"
     if "uncertain" in (sem["polarity"], sem["target_polarity"], sem["modality"]):
@@ -55,7 +80,13 @@ def relation_quality(row: dict[str, Any]) -> str:
 
 
 def traversable_relation(row: dict[str, Any]) -> bool:
+    """Walked by recall, PageRank and topic pages: an affirmed, actual, unconditional edge that needs no review. A
+    type-violating edge is walked at violation_weight() (R1), except in the "do not walk" control (weight 0)."""
     sem = relation_semantics(row)
+    if row.get("type_violation") and violation_weight() <= 0:
+        return False
+    if row.get("value_edge"):
+        return False          # a type-violating edge to a value node kept unfolded (merge.admit_entities)
     return (relation_quality(row) != "needs_review" and sem["polarity"] == "affirmed"
             and sem["target_polarity"] == "affirmed" and sem["modality"] == "actual" and not sem["conditions"])
 
@@ -67,6 +98,8 @@ def relation_label(row: dict[str, Any]) -> str:
     tags.extend(f"{k}={v}" for k, v in sem["conditions"].items())
     if relation_quality(row) == "needs_review":
         tags.append("needs_review")
+    if row.get("type_violation"):
+        tags.append("type_unverified")          # 类型待核: the endpoint types do not fit the predicate (R1)
     return str(row.get("predicate") or row.get("type") or "related_to") + (" [" + "; ".join(tags) + "]" if tags else "")
 
 

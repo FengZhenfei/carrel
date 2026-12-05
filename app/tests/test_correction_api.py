@@ -26,7 +26,7 @@ def env(tmp_path, monkeypatch):
     current = ["v1", graph, schema, [unit]]
     monkeypatch.setattr(governance, "_current", lambda *a: tuple(current))
     get = governance.corrections(settings, "test")
-    payload = {"id": "r1", "action": "entity.type", "targets": [{"key": "avery"}], "value": "person",
+    payload = {"id": "r1", "action": "entity.type", "targets": [{"name": "Avery"}], "value": "person",
                "base_graph_version": "v1", "submitted_by": "reviewer", "evidence": ["document:d"],
                "revision": get["revision"], "library_identity": get["identity"]}
     return settings, payload, current
@@ -48,7 +48,7 @@ def test_preview_commit_duplicate_and_revoke(env):
     assert len(governance.corrections(settings, "test")["records"]) == 1
 
 
-@pytest.mark.parametrize("change", ["version", "revision", "identity", "target", "type", "evidence"])
+@pytest.mark.parametrize("change", ["version", "revision", "identity", "target", "type", "evidence", "key"])
 def test_invalid_preconditions_never_write(env, change):
     settings, payload, current = env
     path = settings.corrections_dir / "test.yaml"
@@ -56,7 +56,8 @@ def test_invalid_preconditions_never_write(env, change):
     if change == "version": current[0] = "v2"
     if change == "revision": payload["revision"] = "old"
     if change == "identity": payload["library_identity"] = "old-library"
-    if change == "target": payload["targets"] = [{"key": "missing"}]
+    if change == "target": payload["targets"] = [{"name": "Missing"}]
+    if change == "key": payload["targets"] = [{"key": "avery"}]          # keys change with the corpus
     if change == "type": payload["value"] = "missing-type"
     if change == "evidence": payload["evidence"] = []
     with pytest.raises(ValueError):

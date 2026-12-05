@@ -62,12 +62,14 @@ def check_gold(items: list[dict[str, Any]], active: Callable[[dict[str, Any], li
 
 def _active_points(kbs: list[str] | None) -> Callable[[dict[str, Any], list[str]], set[str] | None]:
     """Whether the gold points are still active in the knowledge bases the question names (otherwise
-    those given on the command line, otherwise all of them), checked against the main store. A knowledge
-    base that cannot be checked (collection not created yet, gold that is not a valid point id) is not
-    used for a conclusion; when no knowledge base could be checked the result is None."""
-    from . import channels, service
+    those given on the command line, otherwise all of them), read through the published chunk view search
+    itself uses (store.chunks: the SQLite publication ledger over either backend), so a point the vector store
+    holds but the ledger never published is not gold (landing review 2026-11-26: the tool used to read the raw
+    Qdrant client). A knowledge base that cannot be checked (collection not created yet, gold that is not a valid
+    point id) is not used for a conclusion; when no knowledge base could be checked the result is None."""
+    from . import service
 
-    settings, _, q = service.runtime()
+    settings, _, store = service.runtime()
 
     def active(item: dict[str, Any], gold: list[str]) -> set[str] | None:
         alive: set[str] = set()
@@ -76,11 +78,11 @@ def _active_points(kbs: list[str] | None) -> Callable[[dict[str, Any], list[str]
             if kb not in settings.sources:
                 continue
             try:
-                meta = channels.point_meta(q, settings.sources[kb].collection, gold)
+                found = store.chunks.payloads(settings.sources[kb].collection, [str(g) for g in gold])
             except Exception:
                 continue
             checked = True
-            alive |= {pid for pid, m in meta.items() if m.get("active")}
+            alive |= {str(pid) for pid in found}
         return alive if checked else None
 
     return active
@@ -281,22 +283,21 @@ Passage (from file {filename}):
 """
 
 
-def _sample_chunks(q: Any, collection: str, n: int, *, seed: int, min_chars: int = 300) -> list[dict[str, Any]]:
-    from qdrant_client import models
+SAMPLE_BATCH = 256
 
-    flt = models.Filter(must=[models.FieldCondition(key="is_active", match=models.MatchValue(value=True)),
-                              models.FieldCondition(key="block_type", match=models.MatchAny(any=["text", "table", "slide"]))])
+
+def _sample_chunks(store: Any, collection: str, n: int, *, seed: int, min_chars: int = 300) -> list[dict[str, Any]]:
+    """Text, table and slide chunks of at least min_chars, drawn from the published chunks only (the ledger's ids,
+    their payloads read in batches through store.chunks, on either backend), at most two per document."""
+    ids = sorted(str(pid) for pid in store.chunks.published_ids(collection))
     pool: list[dict[str, Any]] = []
-    offset = None
-    while True:
-        points, offset = q.scroll(collection_name=collection, scroll_filter=flt, limit=1000, offset=offset, with_payload=True, with_vectors=False)
-        for p in points:
-            pl = dict(p.payload or {})
-            if len(str(pl.get("text") or "")) >= min_chars:
-                pl["point_id"] = str(p.id)
+    for start in range(0, len(ids), SAMPLE_BATCH):
+        rows = store.chunks.payloads(collection, ids[start:start + SAMPLE_BATCH])
+        for pid in sorted(rows):
+            pl = dict(rows[pid])
+            if str(pl.get("block_type") or "") in ("text", "table", "slide") and len(str(pl.get("text") or "")) >= min_chars:
+                pl["point_id"] = str(pid)
                 pool.append(pl)
-        if offset is None:
-            break
     rnd = random.Random(seed)
     rnd.shuffle(pool)
     # At most two chunks per document, so a large document cannot fill the whole set
@@ -320,7 +321,7 @@ def make_set(kb_id: str, n: int, out_path: str, *, seed: int = 7) -> dict[str, A
 
     from . import service
 
-    settings, ss, q = service.runtime()
+    settings, ss, store = service.runtime()
     if kb_id not in settings.sources:
         raise KeyError(kb_id)
     source = settings.sources[kb_id]
@@ -328,7 +329,7 @@ def make_set(kb_id: str, n: int, out_path: str, *, seed: int = 7) -> dict[str, A
     client = ChatClient(spec, cache=LLMCache(None), max_tokens=400, temperature=0.3)
     items: list[dict[str, Any]] = []
     skipped = 0
-    for pl in _sample_chunks(q, source.collection, n, seed=seed):
+    for pl in _sample_chunks(store, source.collection, n, seed=seed):
         if len(items) >= n:
             break
         text = str(pl.get("text") or "")[:2500]

@@ -14,7 +14,7 @@ from .. import db, discovery
 from ..config import bool_value
 from ..limits import apply_schema_version, normalize_examples, push_schema_version
 from ..models import KBSource
-from ..ontology import SchemaError, entry_model, from_linkml, load_linkml, to_linkml
+from ..ontology import SchemaError, entry_model, from_linkml, linkml_name, load_linkml, to_linkml
 
 ORIGIN_MANUAL = "manual"
 ORIGIN_BLANK = "auto_blank"
@@ -39,9 +39,46 @@ class SuggestBusy(ValueError):
     """Claiming the mark failed: another place is extracting."""
 
 
-def load_config(settings: Any, kb_id: str) -> dict[str, Any]:
+class LabelsIncomplete(ValueError):
+    """A full build needs a complete label version. Keep serving the published graph until labels are re-extracted."""
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = list(problems)
+        super().__init__("The label version in effect is incomplete (" + "; ".join(self.problems) + "): extract the "
+                         "labels again in the console; the graph in use stays as it is")
+
+
+class RegistryUnreadable(RuntimeError):
+    """The registry (kb_sources in the state database) could not be read: a lock timeout, a missing table, an
+    unreadable file. Such a read proves nothing about the knowledge base's switches or its active schema, so what
+    depended on it does not go ahead -- a build holds its version back instead of publishing it (C6). Only a registry
+    that answers "no such KB" (discovery.get_config raises KeyError(kb_id): extra sources, test stubs) still counts as
+    not registered. Deliberately not a GraphBuildCalledOff: nobody turned anything off or paused anything."""
+
+    def __init__(self, kb_id: str, cause: BaseException, *, outcome: str = "") -> None:
+        self.kb_id = kb_id
+        self.cause = cause
+        text = f"Could not read the registry entry of knowledge base {kb_id} ({cause!r})"
+        super().__init__(f"{text}; {outcome}" if outcome else text)
+
+
+def load_config(settings: Any, kb_id: str, *, strict: bool = False) -> dict[str, Any]:
     with db.connect(settings.state_db) as con:
-        return discovery.get_config(con, kb_id)
+        return discovery.get_config(con, kb_id, strict=strict)
+
+
+def registered_config(settings: Any, kb_id: str) -> dict[str, Any] | None:
+    """The KB's configuration from the registry; None only when the registry has no row for it. Any other failure
+    raises RegistryUnreadable, a row whose configuration cannot be decoded included (read leniently it passed for an
+    empty configuration, and the build reported the graph as turned off)."""
+    try:
+        return load_config(settings, kb_id, strict=True)
+    except KeyError as exc:
+        if exc.args == (kb_id,):
+            return None
+        raise RegistryUnreadable(kb_id, exc) from exc
+    except Exception as exc:
+        raise RegistryUnreadable(kb_id, exc) from exc
 
 
 def active_schema_entry(config: dict[str, Any]) -> dict[str, Any] | None:
@@ -58,16 +95,73 @@ def active_schema_entry(config: dict[str, Any]) -> dict[str, Any] | None:
 
 def active_schema_entry_for(settings: Any, kb_id: str) -> dict[str, Any] | None:
     """Same as above but read from the state database; unregistered KBs (extra sources, test stubs) count as having
-    no version."""
-    try:
-        return active_schema_entry(load_config(settings, kb_id))
-    except Exception:
-        return None
+    no version. A registry that cannot be read raises RegistryUnreadable instead of passing for "no version": the
+    build record would carry no schema version and the endpoint ledger would be skipped without a word (C6)."""
+    config = registered_config(settings, kb_id)
+    return active_schema_entry(config) if config is not None else None
 
 
 def schema_missing(config: dict[str, Any]) -> bool:
     """没有生效的模式版本:建图会退到兜底类型表 —— 这就是「空白图」。"""
     return not config.get("graph_schema_active")
+
+
+def model_problems(model: dict[str, Any] | None) -> list[str]:
+    """What keeps an induced label model from being complete; empty = complete (B1). Every type that is published
+    has a definition, and the scenario profile has a valid axis. Optional parts may be empty: corpus examples,
+    profile heading lists, type words."""
+    from .schema import PROFILE_AXES
+
+    if not model or not model.get("types"):
+        return ["no entity types"]
+    types = [t for t in model.get("types") or [] if not t.get("abstract")]
+    problems = []
+    undefined = [t["name"] for t in types if not str(t.get("description") or "").strip()]
+    if undefined:
+        problems.append(f"{len(undefined)}/{len(types)} entity types have no definition")
+    if str((model.get("profile") or {}).get("axis") or "") not in PROFILE_AXES:
+        problems.append("the scenario profile has no valid axis")
+    return problems
+
+
+def version_problems(entry: dict[str, Any] | None) -> list[str]:
+    """model_problems of a stored label version. An uploaded LinkML is checked by its own rules when it is uploaded
+    (from_linkml) and is never held to the induced versions' completeness (definitions and profile are its
+    author's choice): it has none here. A version that cannot be read is not complete."""
+    if not entry:
+        return ["no label version"]
+    if entry.get("origin") == ORIGIN_UPLOAD:
+        return []
+    model = entry_model(entry)
+    if model is None:
+        return ["the version cannot be read"]
+    return model_problems(model)
+
+
+def adoptable_version(config: dict[str, Any]) -> dict[str, Any] | None:
+    """The version a build without an active version adopts instead of extracting a new one: the newest in the
+    ring (extracted in the console and never saved), and only when it is complete (B1, user decision 2026-11-26:
+    only a complete version is reused). None when there is none: the build extracts a new one."""
+    versions = [dict(v) for v in (config.get("graph_schema_versions") or [])]
+    if versions and not version_problems(versions[0]):
+        return versions[0]
+    return None
+
+
+def active_version_problems(config: dict[str, Any]) -> list[str]:
+    """Problems of the version in effect that a build would reuse; empty when it is complete, uploaded, or when
+    there is none (the build then extracts or adopts one first)."""
+    entry = active_schema_entry(config)
+    if entry is None:
+        return []
+    problems = version_problems(entry)
+    return [f"label version {entry.get('id')}: {p}" for p in problems]
+
+
+def needs_label_extraction(config: dict[str, Any]) -> bool:
+    """A full build of this knowledge base extracts labels first (ensure_schema_before_build), so it needs the
+    label model: no active version and none in the ring to adopt."""
+    return schema_missing(config) and adoptable_version(config) is None
 
 
 def suggest_in_progress(settings: Any, kb_id: str) -> dict[str, Any] | None:
@@ -193,9 +287,9 @@ def adopt_latest_schema_version(settings: Any, source: KBSource) -> dict[str, An
     with db.connect(settings.state_db) as con:
         stored = discovery.get_config(con, source.kb_id)
         versions = [dict(v) for v in (stored.get("graph_schema_versions") or [])]
-        if not versions or stored.get("graph_schema_active"):
+        entry = adoptable_version(stored)        # newest first in the ring
+        if entry is None or stored.get("graph_schema_active"):
             return None
-        entry = versions[0]                       # newest first in the ring
         updates: dict[str, Any] = {"graph_schema_versions": versions, "graph_schema_active": str(entry["id"])}
         apply_schema_version({"graph_schema_versions": versions}, updates)
         discovery.set_config(con, source.kb_id, updates)
@@ -259,10 +353,10 @@ def attach_source_support(settings: Any, source: KBSource, prior: dict[str, Any]
     prior["source_support"] = supported_definitions(graph, prior["schema_model"], live)
 
 
-def reload_source(settings: Any, source: KBSource) -> KBSource:
+def reload_source(settings: Any, source: KBSource, config: dict[str, Any] | None = None) -> KBSource:
     """Reassemble the KBSource from the configuration now in the state database (after a new version was adopted
-    automatically, the build must see the new labels / predicates)."""
-    config = load_config(settings, source.kb_id)
+    automatically, the build must see the new labels / predicates); config: one the caller has already read."""
+    config = load_config(settings, source.kb_id) if config is None else config
     return discovery.build_source(settings.mirror_root, source.source_root, config,
                                   kb_id=source.kb_id, collection=source.collection)
 
@@ -348,6 +442,7 @@ def suggest_schema_version(settings: Any, source: KBSource, *, origin: str, adop
     from .llm import LLMInterrupted
     stop = stop or threading.Event()
     close = None
+    label_cache = None
     started = time.time()
     stop_renewing = threading.Event()
 
@@ -384,12 +479,15 @@ def suggest_schema_version(settings: Any, source: KBSource, *, origin: str, adop
         sample = dict(sample or {})
         progress("domain", len(docs))
         if client is None:
-            from .build import graph_paths, tune_llm_spec
-            from .llm import ChatClient, LLMCache, env_int
+            from .build import tune_llm_spec
+            from .label_cache import LabelCache, label_cache_path
+            from .llm import ChatClient, env_int
             from .sampling_budget import sampling_budget
 
             spec = spec or tune_llm_spec(settings, source)
-            cache = LLMCache(graph_paths(settings, source).cache_file)
+            # B2: label replies have their own cache, owned by the version they make; the build's clean-up never
+            # opens it (it used to delete them all, see label_cache)
+            cache = label_cache = LabelCache(label_cache_path(settings, source.collection))
             close = cache.close
             client = ChatClient(spec, cache=cache, timeout=max(1, env_int("KB_SCHEMA_LLM_TIMEOUT", 900)),
                                 connect_timeout=10, attempts=3,
@@ -400,6 +498,10 @@ def suggest_schema_version(settings: Any, source: KBSource, *, origin: str, adop
         model = result.get("model") or {}
         if not model.get("types"):
             raise ValueError("The model induced no entity types; this version was not added")
+        problems = model_problems(model)
+        if problems:
+            # the steps check their own answers; this is the last word on what is published (B1)
+            raise graph_schema.LabelInductionIncomplete(step="check", detail="; ".join(problems))
         persona = str(result.pop("persona", "") or "").strip()
         model_name = getattr(spec, "name", None) or str((config.get("graph_llm") or {}).get("tune") or "") or None
         version_id = new_version_id(config)
@@ -421,6 +523,9 @@ def suggest_schema_version(settings: Any, source: KBSource, *, origin: str, adop
             "origin": origin,
             "prior_id": str(entry_prior.get("id")) if entry_prior else None,
             "guard": result.get("guard") or {},
+            # whether the parent mapping was answered, how many types got a recognised parent or fell back to the
+            # entity default, and how many end under entity through the type tree
+            "parent_mapping": result.get("parent_mapping") or {},
         }
         if entry_prior and entry_prior.get("observed"):
             # Keep the prior observations for comparison; the next build replaces this ledger.
@@ -458,6 +563,13 @@ def suggest_schema_version(settings: Any, source: KBSource, *, origin: str, adop
                             "sample": {k: v for k, v in result["sample"].items() if k != "chunk_ids"}})
                 db.set_app_config(con, SUGGEST_TASK_PREFIX + source.kb_id, task)
             con.commit()
+        if label_cache is not None:
+            # the new version owns the replies it was made from; what no version in the ring owns goes (B2)
+            try:
+                result["label_replies"] = {"owned": label_cache.own(entry["id"]),
+                                           "reclaimed": label_cache.reclaim(str(v.get("id")) for v in versions)}
+            except Exception as exc:          # bookkeeping only: the version is published either way
+                print(f"[schema] could not record the label replies of {entry['id']}: {exc!r}", flush=True)
         print(f"[schema] {source.kb_id}({source.source_root}) {origin}: version {entry['id']}"
               f"{' adopted' if adopt else ''} types={counts['types']} predicates={counts['predicates']}"
               f" prior={entry['prior_id']} guard={entry['guard']} seconds={result['seconds']}", flush=True)
@@ -478,10 +590,92 @@ def new_version_id(config: dict[str, Any]) -> str:
     return version_id
 
 
-def register_uploaded_schema(settings: Any, source: KBSource, text: str | bytes, *, adopt: bool = False) -> dict[str, Any]:
+_EXAMPLE_SPLIT = "\n\n######################\n"
+
+
+def _example_blocks(examples: str | None) -> list[str]:
+    """The examples one by one, split where the next one begins (a sample text may end in a blank line)."""
+    from ..limits import _EXAMPLE_BOUNDARY_RE
+    return [b for b in _EXAMPLE_BOUNDARY_RE.split(str(examples or "")) if b.strip()]
+
+
+def _example_problems(block: str, schema: Any) -> list[str]:
+    """What in one corpus example the labels of `schema` do not have: an entity type, a predicate, or a relation whose
+    endpoint types the predicate no longer allows."""
+    from . import prompts
+    from .extract import normalize_predicate
+
+    types = {t.casefold() for t in schema.entity_types}
+    allowed = schema.allowed_ends()
+    output = block.rsplit("\nOutput:\n", 1)[1] if "\nOutput:\n" in block else ""
+    typed: dict[str, str] = {}
+    problems: list[str] = []
+    for record in output.replace(prompts.COMPLETION_DELIMITER, "").split("\n##\n"):
+        fields = [f.strip() for f in record.strip().strip("()").split("<|>")]
+        kind = fields[0].strip('"“”').casefold()
+        if kind == "entity" and len(fields) >= 3:
+            typed[fields[1].casefold()] = fields[2]
+            if fields[2].casefold() not in types:
+                problems.append(f"entity type {fields[2]!r}")
+        elif kind == "relationship" and len(fields) >= 4:
+            name = normalize_predicate(fields[3])
+            if name != prompts.DEFAULT_PREDICATE and name not in allowed:
+                problems.append(f"predicate {fields[3]!r}")
+            elif name in allowed:
+                src, tgt = allowed[name]
+                ends = (typed.get(fields[1].casefold(), ""), typed.get(fields[2].casefold(), ""))
+                # an end the example lists no entity for has no type to check (examples list at most 12 entities
+                # but may list relations between others)
+                if not all(not end or schema.endpoint_ok(end, allow) for end, allow in zip(ends, (src, tgt))):
+                    problems.append(f"relation {fields[3]!r} between {ends[0] or '?'} and {ends[1] or '?'}")
+    return problems
+
+
+def fit_examples(examples: str, model: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Corpus examples kept where they fit a revised label model (governance foundation, item 3): an example whose
+    entity types and predicates the model still has, and whose relations its endpoint constraints still allow,
+    teaches the same labelling and is kept, with the menus written into it listing the model's names; one that uses a
+    removed or renamed label teaches what is gone and is dropped. Returns (examples, {"kept", "dropped", "problems"})."""
+    from . import prompts
+    from .extract import ExtractionSchema
+
+    schema = ExtractionSchema.from_model(model)
+    type_names = ", ".join(str(t) for t in schema.entity_types)
+    predicate_names = ", ".join(str(p.get("name")) for p in schema.predicates) or prompts.DEFAULT_PREDICATE
+    kept: list[str] = []
+    report: dict[str, Any] = {"kept": 0, "dropped": 0, "problems": []}
+    for block in _example_blocks(examples):
+        problems = _example_problems(block, schema)
+        if problems:
+            report["dropped"] += 1
+            report["problems"].extend(problems[:5])
+            continue
+        lines = block.split("\n")
+
+        def names(line):
+            return {n.strip().casefold() for n in line.split(": ", 1)[1].split(",") if n.strip()}
+
+        # an example the labels leave as it was stays byte for byte (its text is part of the extraction cache's
+        # fingerprint); a menu line changes only when the names in it do
+        for i, line in enumerate(lines[:4]):
+            if line.startswith("Example ") and line != f"Example {len(kept) + 1}:":
+                lines[i] = f"Example {len(kept) + 1}:"
+            elif line.startswith("Entity_types: ") and names(line) != {t.casefold() for t in schema.entity_types}:
+                lines[i] = "Entity_types: " + type_names
+            elif line.startswith("Predicates: ") and names(line) != names("x: " + predicate_names):
+                lines[i] = "Predicates: " + predicate_names
+        kept.append("\n".join(lines))
+        report["kept"] += 1
+    return _EXAMPLE_SPLIT.join(kept), report
+
+
+def register_uploaded_schema(settings: Any, source: KBSource, text: str | bytes, *, adopt: bool = False,
+                             examples: str | None = None) -> dict[str, Any]:
     """人工上传的 LinkML(插件审定的本体、手写的模式)入环。校验不过抛 SchemaError(带全部错误);
-    读取时丢掉的部分(属性型 slot、enums 之类)作为警告返回。语料示例不在 LinkML 里,上传的版本没有示例,
-    抽取用通用示例。端点账沿用现行版本的:同名谓词上一版确认过的端点组合照样放行。"""
+    读取时丢掉的部分(属性型 slot、enums 之类)作为警告返回。端点账沿用现行版本的:同名谓词上一版确认过的端点组合照样放行。
+    语料示例不在 LinkML 里(治理底座第 3 项):examples 不给,就沿用它修订的那一版(文件里写的 version,是本库环里的
+    一版;否则现行版本)里与新标签相容的示例;给了就用给的(用到新标签里没有的类型、谓词就拒收),给空串就不要示例,
+    抽取用通用示例。"""
     doc = load_linkml(text)
     model, warnings = from_linkml(doc)
     if not model.get("types"):
@@ -490,6 +684,21 @@ def register_uploaded_schema(settings: Any, source: KBSource, text: str | bytes,
         stored = discovery.get_config(con, source.kb_id)
         prior = active_schema_entry(stored)
         version_id = new_version_id(stored)
+        if examples is None:
+            # a file exported from this library names its version; one that does not revises the version in effect
+            named = str(doc.get("version") or "") if doc.get("name") == linkml_name(source.kb_id) else ""
+            base = next((v for v in stored.get("graph_schema_versions") or [] if named and str(v.get("id")) == named), prior)
+            carried, report = fit_examples(normalize_examples((base or {}).get("examples")), model)
+            report["from"] = str(base.get("id")) if base else None
+        else:
+            from .extract import ExtractionSchema
+
+            carried = normalize_examples(examples)
+            schema = ExtractionSchema.from_model(model)
+            problems = [p for block in _example_blocks(carried) for p in _example_problems(block, schema)]
+            if problems:
+                raise SchemaError(["示例里用到新标签没有的: " + "; ".join(dict.fromkeys(problems))])
+            report = {"given": bool(carried)}
         entry = {
             "id": version_id,
             "created_at": int(time.time()),
@@ -498,7 +707,7 @@ def register_uploaded_schema(settings: Any, source: KBSource, text: str | bytes,
             "persona": (prior or {}).get("persona"),
             "linkml": to_linkml(model, name=source.kb_id, version=version_id,
                                 title=str(doc.get("title") or ""), description=str(doc.get("description") or "")),
-            "examples": "",
+            "examples": carried,
             "origin": ORIGIN_UPLOAD,
             "prior_id": str(prior.get("id")) if prior else None,
             "upload": {"name": str(doc.get("name") or ""), "id": str(doc.get("id") or ""),
@@ -518,7 +727,9 @@ def register_uploaded_schema(settings: Any, source: KBSource, text: str | bytes,
     print(f"[schema] {source.kb_id}({source.source_root}) upload: version {version_id}{' adopted' if adopt else ''}"
           f" types={counts['types']} predicates={counts['predicates']} warnings={len(warnings)}", flush=True)
     return {"kb_id": source.kb_id, "version_id": version_id, "adopted": bool(adopt), "origin": ORIGIN_UPLOAD,
-            "warnings": warnings, "entity_types": counts["type_names"], "predicates": counts["predicate_names"]}
+            "warnings": warnings, "entity_types": counts["type_names"], "predicates": counts["predicate_names"],
+            "examples": report}
+
 
 
 def ensure_schema_before_build(settings: Any, source: KBSource, *,

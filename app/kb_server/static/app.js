@@ -562,19 +562,9 @@ function refreshTab(force = false) {
 }
 
 /* ── config form ────────────────────────────────────────── */
-// Preselected when the three model slots are empty, the same name as the backend fallback in
-// resolve_llm_specs: what the form shows is what graph build / label extraction will actually use. When the
-// name does not match the registry (renamed or deleted) it falls back to "(not selected)" instead of
-// pretending. Since 2026-09-09 the label extraction model is preselected too: the automatic label
-// extraction before a blank graph's first build uses it, so it must not show as "(not selected)".
-const DEFAULT_GRAPH_LLM = "DeepSeek V4 Flash";
-
-// Same rule as build.default_graph_llm on the backend: use the default name if present; if the registry
-// has exactly one model, use it
-function defaultGraphLlm() {
-  if (state.llms.some(m => m.name === DEFAULT_GRAPH_LLM)) return DEFAULT_GRAPH_LLM;
-  return state.llms.length === 1 ? state.llms[0].name : "";
-}
+// The three model slots start "(not selected)": no slot has a default (user decision 2026-11-26), even when
+// the registry holds a single model. The form shows what the build will use; the backend refuses a step
+// whose model is not chosen (resolve_llm_specs).
 
 // Progress against the auto-rebuild conditions: the verdict of the scheduled check (evaluate_rebuild) gives
 // one percentage per condition, shown after the matching label. Time condition = elapsed days / threshold
@@ -594,11 +584,9 @@ function rebuildProgressParts(rc) {
   return out;
 }
 
-function llmOptions(selectedName, { fallback = false } = {}) {
-  let picked = selectedName;
-  if (!picked && fallback) picked = defaultGraphLlm();
+function llmOptions(selectedName) {
   return `<option value="">${t("未选择")}</option>` +
-    state.llms.map(m => `<option value="${esc(m.name)}" ${picked === m.name ? "selected" : ""}>${esc(m.name)}</option>`).join("");
+    state.llms.map(m => `<option value="${esc(m.name)}" ${selectedName === m.name ? "selected" : ""}>${esc(m.display_name || m.name)}</option>`).join("");
 }
 
 function vlmOptions(selectedName) {
@@ -606,7 +594,7 @@ function vlmOptions(selectedName) {
   const missing = selectedName && !models.some(m => m.name === selectedName);
   return `<option value="">${t("未选择")}</option>` +
     (missing ? `<option value="${esc(selectedName)}" selected>${esc(selectedName)} (${t("不可用")})</option>` : "") +
-    models.map(m => `<option value="${esc(m.name)}" ${selectedName === m.name ? "selected" : ""}>${esc(m.name)}</option>`).join("");
+    models.map(m => `<option value="${esc(m.name)}" ${selectedName === m.name ? "selected" : ""}>${esc(m.display_name || m.name)}</option>`).join("");
 }
 
 const parseActionPending = new Map();
@@ -788,10 +776,10 @@ async function renderConfig() {
         $("#cfg-vlm").innerHTML = vlmOptions(c.vlm_model);
         $("#cfg-guc").value = String(c.graph_unit_chunks ?? 3);
         $("#cfg-ggl").value = String(c.graph_max_gleanings ?? 1);
-        // All three model slots preselect the default model when empty
-        $("#cfg-ge").innerHTML = llmOptions(g.extract, { fallback: true });
-        $("#cfg-gs").innerHTML = llmOptions(g.summarize, { fallback: true });
-        $("#cfg-gt").innerHTML = llmOptions(g.tune, { fallback: true });
+        // An empty slot shows "(not selected)": there is no default model
+        $("#cfg-ge").innerHTML = llmOptions(g.extract);
+        $("#cfg-gs").innerHTML = llmOptions(g.summarize);
+        $("#cfg-gt").innerHTML = llmOptions(g.tune);
         // A version just extracted but not yet saved must not be wiped by an unrelated re-fetch. Turning the
         // graph switch off or switching panels both trigger a re-fetch -- that is how kb_004 lost its
         // labels on 2026-08-24: the refresh from the switch reset dirty to false, save was clicked right
@@ -838,9 +826,9 @@ async function renderConfig() {
       $("#cfg-vlm").innerHTML = vlmOptions(dd.vlm_model);
       $("#cfg-guc").value = String(dd.graph_unit_chunks ?? 3);
       $("#cfg-ggl").value = String(dd.graph_max_gleanings ?? 1);
-      $("#cfg-ge").innerHTML = llmOptions(null, { fallback: true });
-      $("#cfg-gs").innerHTML = llmOptions(null, { fallback: true });
-      $("#cfg-gt").innerHTML = llmOptions(null, { fallback: true });
+      $("#cfg-ge").innerHTML = llmOptions(null);
+      $("#cfg-gs").innerHTML = llmOptions(null);
+      $("#cfg-gt").innerHTML = llmOptions(null);
       // A draft KB has no indexed chunks yet, so no labels can be extracted: empty falls back to the global
       // default
       setSchemaView(null);
@@ -957,10 +945,10 @@ $("#cfg-graph").addEventListener("change", async ev => {
   }
   ev.target.disabled = true;
   try {
-    await api(`/kbs/${encodeURIComponent(kb.kb_id)}/config`, {
+    const result = await api(`/kbs/${encodeURIComponent(kb.kb_id)}/config`, {
       method: "PUT", body: { graph_enabled: false },
     });
-    toast(building ? t("已关闭知识图谱并停止建图;进度与缓存保留,下次建图从断点继续")
+    showGraphConfigResult(result, building ? t("已关闭知识图谱并停止建图;进度与缓存保留,下次建图从断点继续")
       : t("已关闭知识图谱;已建好的图谱数据保留,只是不再自动重建"));
     state.cfgKey = null;   // 强制下一轮重新拉配置,别拿旧值回填
   } catch (e) {
@@ -1015,7 +1003,9 @@ $("#sel-toggle").addEventListener("change", async ev => {
         t("确认关闭"));
       if (!ok) { ev.target.checked = true; ev.target.disabled = false; state.toggling = false; renderConfig(); return; }
       const r = await api(`/kbs/${encodeURIComponent(kb.kb_id)}/unenroll`, { method: "POST" });
-      toast(t("已关闭,{0} 个文件进入失活队列", r.files_delete_queued));
+      toast(r.graph_queue_error
+        ? t("知识库已关闭，{0} 个文件进入失活队列。未能确认排队的建图任务已取消，重新开启前请检查队列状态。", r.files_delete_queued)
+        : t("已关闭,{0} 个文件进入失活队列", r.files_delete_queued));
     }
   } catch (e) { toast(t("操作失败: ") + t(e.message)); }
   ev.target.disabled = false;
@@ -1221,14 +1211,19 @@ $("#cfg-gver").addEventListener("change", ev => {
   renderGraphSchema();
 });
 
+function showGraphConfigResult(result, successMessage) {
+  const warnings = result.warnings || [];
+  toast(warnings.length ? warnings.map(message => t(message)).join("\n") : successMessage);
+}
+
 $("#cfg-gsave").addEventListener("click", async () => {
   const kb = selectedEntry();
   if (!kb || kb.state !== "active") return;
   if ((kb.jobs_active || 0) > 0) { await noticeDialog(PARSE_BUSY_MSG); return; }
   try {
-    await api(`/kbs/${encodeURIComponent(kb.kb_id)}/config`, { method: "PUT", body: collectGraphConfig() });
+    const result = await api(`/kbs/${encodeURIComponent(kb.kb_id)}/config`, { method: "PUT", body: collectGraphConfig() });
     markGraphConfigSaved();            // persisted, clear the "unsaved" hint
-    toast(t("图谱配置已保存,按自动策略运行,也可手动开始或继续"));
+    showGraphConfigResult(result, t("图谱配置已保存,按自动策略运行,也可手动开始或继续"));
   } catch (e) { toast(t("保存失败: ") + t(e.message)); }
   await refreshOverview();
 });
@@ -2308,11 +2303,20 @@ function renderGraphPanel() {
       <div><b>${fmtNum(c.relations ?? 0)}</b><span>${t("关系")}</span></div>
       <div><b>${fmtNum(c.text_units ?? 0)}</b><span>${t("单元")}</span></div>
     </div>${b.counts_at ? `<div class="gstats-at">${t("更新于")} ${esc(fmtTs(b.counts_at))}</div>` : ""}` : "";
-  // Units whose extraction failed (at <=5% the build still completes) used to be invisible in the UI: say
-  // how many and how many documents are involved (health check R3)
+  // Units whose extraction failed (builds published before 2026-11-26 could complete with up to 5% of them;
+  // since zero tolerance a failed unit stops the build) used to be invisible in the UI: say how many and how many
+  // documents are involved (health check R3)
   const failedUnits = b.extract_failed_units
     ? `<div class="hint" style="margin-top:6px">${t("{0} 个单元抽取失败", fmtNum(b.extract_failed_units))}${(b.extract_failed_documents || []).length ? t("(涉及 {0} 份文档)", b.extract_failed_documents.length) : ""}</div>`
     : "";
+  // B1: the timer skipped a rebuild because the label version in effect is incomplete, or its label
+  // re-extraction failed and made no version: say so, the labels have to be extracted again
+  const lc = b.last_check || {};
+  const labelsHint = lc.skipped_reason === "labels_incomplete"
+    ? `<div class="hint warn" style="margin-top:6px">${t("定时重建已跳过:生效的标签版本不完整({0}),请重新抽取标签", esc(t(lc.skipped_detail || "")))}</div>`
+    : (lc.label_refresh_error
+      ? `<div class="hint" style="margin-top:6px">${t("上次定时重建前重新抽标签失败,没有生成新版本;沿用的是生效中的完整版本")}</div>`
+      : "");
   const phaseNames = { prepare_input: "准备语料", extract: "实体抽取", merge: "实体归并",
     facts: "结构化事实", compile: "编译视图页", enrich: "写入向量库", neo4j_import: "图谱库导入" };
   const meta = schema ? [[t("当前版本"), b.active_graph_version || "—"], [t("任务 id"), schema.task_id || "—"]] : [
@@ -2344,7 +2348,7 @@ function renderGraphPanel() {
     ${text ? `<div class="gstat"><span class="dot ${graphDot(kb)}"></span><span class="big">${esc(text)}</span></div>` : ""}
     ${extra ? `<div class="${fail ? "err" : "muted"} small" style="word-break:break-all">${esc(extra)}</div>` : ""}
     ${(schema || st === "running" || st === "failed" || st === "stopped") && b.active_graph_version ? `<div class="muted small">${esc(t("当前可用 {0}", b.active_graph_version))}</div>` : ""}
-    ${cards || (st === "ok" ? `<div class="muted small">${t("已建成")}</div>` : "")}${failedUnits}${details}`);
+    ${cards || (st === "ok" ? `<div class="muted small">${t("已建成")}</div>` : "")}${failedUnits}${labelsHint}${details}`);
 }
 
 /* ── graph preview: entities and relations of the current version, drawn as a force-directed graph ───────
@@ -3458,7 +3462,7 @@ function applyNameMarquee(scope) {
 function renderLlmView(div, m) {
   div.innerHTML = `
     <div class="llm-top">
-      <span class="llm-title" title="${esc(m.name)}"><span class="llm-title-inner"><span class="llm-seg">${esc(m.name)}</span></span></span>
+      <span class="llm-title" title="${esc(m.display_name || m.name)}"><span class="llm-title-inner"><span class="llm-seg">${esc(m.display_name || m.name)}</span></span></span>
       <span class="llm-actions">
         ${m.has_api_key ? `<span class="llm-chip key">${t("Key 已配置")}</span>` : ""}
         <button class="sm ghost c-edit">${t("编辑")}</button>
@@ -3471,7 +3475,7 @@ function renderLlmView(div, m) {
   scheduleNameMarquee(div);
   div.querySelector(".c-edit").addEventListener("click", () => {
     renderLlmForm(div, m);
-    div.querySelector(".c-base").focus();
+    div.querySelector(".c-name").focus();
   });
   div.querySelector(".c-del").addEventListener("click", async () => {
     // Deletion is no longer refused when KBs reference it, but which fields go empty must be spelled out
@@ -3481,7 +3485,7 @@ function renderLlmView(div, m) {
       ? t("\n\n以下知识库在引用它,删除后对应栏位会清空:\n")
         + used.map(u => `· ${u.source_root} — ${(u.steps || []).map(s => t(s)).join(t("、"))}`).join("\n")
       : "";
-    if (!(await confirmDialog(t("删除模型「{0}」?", m.name) + detail, t("确认删除")))) return;
+    if (!(await confirmDialog(t("删除模型「{0}」?", m.display_name || m.name) + detail, t("确认删除")))) return;
     try {
       const r = await api(`/llms/${encodeURIComponent(m.name)}`, { method: "DELETE" });
       const n = (r.cleared || []).length;
@@ -3496,8 +3500,8 @@ function renderLlmForm(div, m) {
   const isNew = !m;
   div.innerHTML = `
     <div class="llm-form-row">
-      <div class="fld"><label class="f">${t("名称")}${isNew ? t("(唯一,保存后不可改)") : ""}</label>
-        <input type="text" class="c-name" placeholder="${t("如 deepseek-v3")}" value="${m ? esc(m.name) : ""}" ${isNew ? "" : "readonly"}></div>
+      <div class="fld"><label class="f">${t("名称")}</label>
+        <input type="text" class="c-name" placeholder="${t("如 deepseek-v3")}" value="${m ? esc(m.display_name || m.name) : ""}" required maxlength="64"></div>
       <div class="fld"><label class="f">Model ID</label>
         <input type="text" class="c-model mono" placeholder="${t("如 deepseek-chat")}" value="${m ? esc(m.model_id) : ""}"></div>
     </div>
@@ -3545,6 +3549,7 @@ function renderLlmForm(div, m) {
       if (!maxInput.reportValidity()) throw new Error(t("最大输入必须是正整数(tokens)"));
       if (!div.querySelector(".c-concurrency").reportValidity()) throw new Error(t("请求并发必须是 1 到 256 的整数"));
       await api("/llms", { method: "POST", body: {
+        original_name: m?.name ?? null,
         name: div.querySelector(".c-name").value,
         base_url: div.querySelector(".c-base").value,
         model_id: div.querySelector(".c-model").value,
@@ -3586,9 +3591,8 @@ async function refreshLlms() {
       const el = document.querySelector(sel);
       if (!el) return;
       const cur = el.value;
-      el.innerHTML = llmOptions(cur, { fallback: true });
-      // cur may be the model just deleted: forcing it back would replace the default llmOptions picked
-      // with empty
+      el.innerHTML = llmOptions(cur);
+      // cur may be the model just deleted: then the slot shows "(not selected)"
       if ([...el.options].some(o => o.value === cur)) el.value = cur;
     });
   } catch (e) { /* retried the next time the panel opens */ }

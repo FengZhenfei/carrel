@@ -31,11 +31,13 @@ def parse_pptx_enhanced(
 ) -> list[ParsedBlock]:
     structure_path = prepare_pptx_for_structure_parsers(path, cache_dir)
     print(f"[parser] pptx mineru start file={path.name}", flush=True)
+    unread: list[ParsedBlock] = []           # pictures the recogniser named without delivering their file
     structured = mineru_pptx_blocks(
         mineru_url=mineru_url,
         path=structure_path,
         cache_dir=cache_dir,
         timeout=timeout,
+        unread_pictures=unread,
     )
     print(f"[parser] pptx mineru done blocks={len(structured)} file={path.name}", flush=True)
     blocks = aggregate_mineru_slide_blocks(structured, path)
@@ -63,7 +65,8 @@ def parse_pptx_enhanced(
     )
     tidy_visual_blocks(image_blocks)
     ensure_visual_blocks_have_text(image_blocks, doc_name=path.name)
-    return blocks
+    # The unread pictures go last, for the chunk check to count: no step above has met them (mineru_pdf.unread_picture)
+    return blocks + unread
 
 
 def prepare_pptx_for_structure_parsers(path: Path, cache_dir: Path) -> Path:

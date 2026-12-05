@@ -76,8 +76,9 @@ class LLMEmptyResponse(RuntimeError):
 class LLMInputRejected(LLMCallError):
     """The server explicitly rejected this input (content moderation, context length exceeded): only a different
     input would change that, retrying is pointless, and it is no sign of the service being down. A unit-level
-    failure that counts neither towards the circuit breaker nor towards the "extraction is broken" failure
-    ratio."""
+    failure that does not count towards the circuit breaker. Since 2026-11-26 (zero tolerance) it stops the graph
+    build phase at once, without the phase's retries (build.GraphUnitsRejected): it used to be left out of the
+    phase's failures as "a loss inherent to the corpus"."""
 
 
 class LLMInputBudgetExceeded(LLMInputRejected):
@@ -122,8 +123,9 @@ class LLMSpec:
     def from_row(cls, row: Any) -> "LLMSpec":
         keys = row.keys() if hasattr(row, "keys") else ()
         protocol = str(row["protocol"] if "protocol" in keys else "openai").strip().lower() or "openai"
+        name = row["display_name"] if "display_name" in keys else None
         return cls(
-            name=str(row["name"] if "name" in keys else row["model_id"]),
+            name=str(name or (row["name"] if "name" in keys else row["model_id"])),
             base_url=str(row["base_url"]).rstrip("/"),
             api_key=str(row["api_key"] or ""),
             model_id=str(row["model_id"]),
@@ -521,6 +523,7 @@ class ChatClient:
         validate: Callable[[str], bool] | None = None,
         correction: str | None = None,
         meta: dict[str, Any] | None = None,
+        complete: Callable[[str], bool] | None = None,
     ) -> str:
         """validate: the caller's check of the content format (e.g. "parses as facts JSON"). A response that fails it
         is not cached and is requested once more with a correction hint; if it still fails, LLMMalformedResponse
@@ -528,7 +531,12 @@ class ChatClient:
         whether the service is alive. Old cached responses go through the check too and are dropped and re-called
         when they fail. When meta is given it is filled with this response's finish_reason / truncated / cached;
         a response cut off by max_tokens is not cached (if it were, the next resume would never see the
-        "truncated" signal and would reuse the incomplete result as-is)."""
+        "truncated" signal and would reuse the incomplete result as-is).
+        complete: the caller's check that a well-formed response is also whole (a facts JSON cut off inside
+        its list but recoverable from its prefix passes validate and fails complete). Such a response is
+        returned, so this round can recover what it holds, but it is not cached, and a cached response that
+        fails the check is dropped and asked again (landing review 2026-11-26: a cut-off reply the provider
+        called finished was cached and hit on every rerun)."""
         messages = as_messages(prompt_or_messages)
         max_tokens = self.max_tokens if max_tokens is None else int(max_tokens)
         temperature = self.temperature if temperature is None else float(temperature)
@@ -536,7 +544,8 @@ class ChatClient:
         self._check_input_budget(messages)
         if use_cache:
             hit = self.cache.get(key)
-            if hit is not None and validate is not None and not validate(hit):
+            if hit is not None and ((validate is not None and not validate(hit))
+                                    or (complete is not None and not complete(hit))):
                 self.cache.delete(key)
                 with self._lock:
                     self.stats["cache_evicted"] += 1
@@ -595,7 +604,7 @@ class ChatClient:
                 nudged = messages + [{"role": "assistant", "content": content},
                                      {"role": "user", "content": correction or _MALFORMED_NUDGE}]
                 continue        # no backoff: format problems have nothing to do with service load
-            if use_cache and not call_meta.get("truncated"):
+            if use_cache and not call_meta.get("truncated") and (complete is None or complete(content)):
                 key = cache_key(self.spec, messages, call_meta.get("request_parameters", self._params(max_tokens, temperature)))
                 self.cache.put(key, self.spec.model_id, content)
             return content

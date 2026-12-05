@@ -323,12 +323,14 @@ const ZH_EN = {
   "确认关闭": "Disable",
   "已关闭知识图谱并停止建图;进度与缓存保留,下次建图从断点继续": "Knowledge graph disabled and the build stopped; progress and cache are kept, the next build resumes from there",
   "已关闭知识图谱;已建好的图谱数据保留,只是不再自动重建": "Knowledge graph disabled; the built graph data is kept, it just stops rebuilding automatically",
+  "图谱已关闭，但未能确认排队的建图任务已取消。重新开启前请检查队列状态。": "The graph is off, but cancellation of queued builds could not be confirmed. Check the queue before turning the graph back on.",
   "关闭失败: ": "Disable failed: ",
   "「{0}」已恢复(保留期内,不重新解析)": "“{0}” restored (within the retention window, no re-parse)",
   "「{0}」已开启,开始解析": "“{0}” enabled, parsing started",
   "关闭知识库 {0} 天后会自动删除当前解析结果,确认关闭?": "Disabling deletes the current parse results automatically after {0} days. Disable?",
   "\n\n正在解析的任务会停止,已入库的内容保留;重新开启时恢复数据并接着解析剩下的文件": "\n\nRunning parse jobs stop and indexed content is kept; re-enabling restores the data and continues with the remaining files",
   "已关闭,{0} 个文件进入失活队列": "Disabled; {0} files queued for deactivation",
+  "知识库已关闭，{0} 个文件进入失活队列。未能确认排队的建图任务已取消，重新开启前请检查队列状态。": "Knowledge base closed. {0} files queued for deactivation. Cancellation of queued graph builds could not be confirmed. Check the queue before reopening.",
   "操作失败: ": "Operation failed: ",
   "{0} 需要填一个整数": "{0} must be an integer",
   "自动重建·新增内容条件需为不小于 1 的整数": "The auto-rebuild new-content condition must be an integer of at least 1",
@@ -504,6 +506,8 @@ const ZH_EN = {
   "单元": "Units",
   "更新于": "Updated",
   "{0} 个单元抽取失败": "Extraction failed for {0} units",
+  "定时重建已跳过:生效的标签版本不完整({0}),请重新抽取标签": "Scheduled rebuild skipped: the label version in effect is incomplete ({0}); extract the labels again",
+  "上次定时重建前重新抽标签失败,没有生成新版本;沿用的是生效中的完整版本": "The label re-extraction before the last scheduled rebuild failed and made no new version; the complete version in effect was used",
   "(涉及 {0} 份文档)": " (across {0} documents)",
   ",已成功的都在图里;下次建图只补这些": "; everything that succeeded is in the graph, the next build only fills these in",
   "续跑时跳过": "skipped when resuming",
@@ -629,7 +633,7 @@ const ZH_EN = {
   "已删除;{0} 个知识库的对应栏位已清空": "Deleted; the fields of {0} knowledge bases were cleared",
   "已删除": "Deleted",
   "名称": "Name",
-  "(唯一,保存后不可改)": " (unique, cannot be changed after saving)",
+  "该模型名称已被使用": "This model name is already in use",
   "如 deepseek-v3": "e.g. deepseek-v3",
   "如 deepseek-chat": "e.g. deepseek-chat",
   "接口协议": "Protocol",
@@ -689,6 +693,9 @@ const ZH_EN = {
   "模式文件是空的": "The schema file is empty",
   "请求体不是合法的 JSON": "The request body is not valid JSON",
   "JSON 请求体要带 linkml 字段(YAML 原文)": "A JSON request body needs a linkml field (the YAML text)",
+  "examples 要是文字(语料示例原文)": "examples must be text",
+  "候选版本是整库全量建图": "a candidate is a full build of the whole corpus",
+  "候选版本要有已生效的标签版本": "a candidate needs a label version in effect",
   "graph_parent_types 的值必须是八个上层类之一": "The values of graph_parent_types must be one of the eight upper classes",
   "模型没有归纳出实体类型,这一版没有入环": "The model induced no entity types; this version was not added",
   "正在生效的那一版不能删:图就是按它建的,删了就再也选不回来": "The version in effect cannot be deleted: the graph was built with it and it could never be selected again",
@@ -793,6 +800,7 @@ const ZH_EN_PATTERNS = [
   [/^(\d+) 个只有标题的碎片$/, "$1 heading-only fragments"],
   [/^(\d+) 张图片的识读文字超过预算 ([\d.]+) 倍[,，]VLM \/ MinerU 输出可能失控$/, "$1 images whose recognized text exceeds $2× the budget; VLM / MinerU output may have run away"],
   [/^(\d+)\/(\d+) 个表格片没有表头$/, "$1/$2 table chunks have no header"],
+  [/^有 (\d+) 处内嵌图片无法读取$/, "$1 embedded images could not be read"],
   [/^(.+?)[(（]已完成[,，]跳过[)）]$/, (m, label) => `${t(label)} (done, skipped)`],
   [/^(.+?)[(（]第 (\d+) 次失败[,，](\d+)s 后重试[)）]$/, (m, label, n, s) => `${t(label)} (attempt ${n} failed, retrying in ${s}s)`],
   [/^实体抽取 (\d+)\/(\d+) 单元[(（]缓存 (\d+)[)）]$/, "Entity extraction $1/$2 units (cached $3)"],
@@ -921,7 +929,12 @@ const EN_ZH_PATTERNS = [
   [/^The visual embedding service rejected (\d+) images; they have no visual vector$/, "视觉嵌入拒收 $1 张图,这些图没有视觉向量"],
   [/^Stored (\d+) points \((\d+) visual vectors\), took (.+)$/, "入库 $1 点(跨模态向量 $2),耗时 $3"],
   [/^The file content changed after the scan \((\d+) bytes, mtime (\d+) at scan time, now (\d+) bytes, mtime (\d+)\); (not parsed this round|the parse result was not stored); the next scan queues it again with the new content$/, (m, a, ma, b, mb, what) => `文件内容在扫描之后变了(扫描时 ${a} 字节、修改时间 ${ma},现在 ${b} 字节、修改时间 ${mb}),${what === "not parsed this round" ? "这一轮不解析" : "解析结果不写入"},下一轮扫描按新内容重新排队`],
-  [/^VLM description failed for (\d+)\/(\d+) images; this parse was not stored so that no document is left without image descriptions$/, "VLM 描述失败 $1/$2 张,本次解析不入库以免留下没有图片描述的文档"],
+  // Stored as the repr of the exception (RuntimeError('...')): the outer layer is kept as it is; the kinds of failure
+  // in brackets come from vlm_error_kind (status code, timeout, unreadable answer), never the service's own message
+  [/^(\w+\(["'])?VLM description failed for (\d+)\/(\d+) images(?: \((.+?)\))?; this parse was not stored so that no document is left without image descriptions(["']\))?$/,
+   (m, wrap, n, total, reasons, close) => `${wrap || ""}VLM 描述失败 ${n}/${total} 张${reasons ? "(" + vlmReasonsZh(reasons) + ")" : ""},本次解析不入库以免留下没有图片描述的文档${close || ""}`],
+  [/^(\w+\(["'])?VLM caption failed for image file (.+?): ([^'"]+?)(["']\))?$/,
+   (m, wrap, name, kind, close) => `${wrap || ""}图片文件 ${name} 的 VLM 描述失败:${vlmReasonsZh(kind)}${close || ""}`],
   // A job's error string is the repr of the exception (NonRetryableParseError('...')); the outer layer is kept as it is
   [/^(\w+\(["'])?The embedding service rejected chunk (\d+)\/(\d+) \(block_id=(.+?), (\d+) tokens\): ([\s\S]*)$/, (m, wrap, i, n, block, tokens, rest) => `${wrap || ""}嵌入服务拒收第 ${i}/${n} 片(block_id=${block},${tokens} token):${rest}`],
   [/^The whole document is a single chunk of (\d+) tokens, over twice the budget$/, "整份文档只有 1 块却有 $1 token,超过预算两倍"],
@@ -930,6 +943,7 @@ const EN_ZH_PATTERNS = [
   [/^(\d+) heading-only fragments$/, "$1 个只有标题的碎片"],
   [/^(\d+) images whose recognized text exceeds ([\d.]+)× the budget; VLM \/ MinerU output may have run away$/, "$1 张图片的识读文字超过预算 $2 倍,VLM / MinerU 输出可能失控"],
   [/^(\d+)\/(\d+) table chunks have no header$/, "$1/$2 个表格片没有表头"],
+  [/^(\d+) embedded images could not be read$/, "有 $1 处内嵌图片无法读取"],
   [/^(.+?) \(done, skipped\)$/, (m, label) => `${translateZh(label)}(已完成,跳过)`],
   [/^(.+?) \(attempt (\d+) failed, retrying in (\d+)s\)$/, (m, label, n, sec) => `${translateZh(label)}(第 ${n} 次失败,${sec}s 后重试)`],
   [/^Entity extraction (\d+)\/(\d+) units \(cached (\d+)\)$/, "实体抽取 $1/$2 单元(缓存 $3)"],
@@ -950,7 +964,16 @@ const EN_ZH_PATTERNS = [
   [/^Unknown graph step: (.+)$/, "未知建图步骤: $1"],
   [/^Graph step (\S+) references model (.+), which is not in the registry$/, "建图步骤 $1 引用的模型 $2 不在注册表中"],
   [/^Could not trigger the scan \/ worker \((.+?)\); check the background services$/, "无法触发扫描/解析($1);请检查后台服务"],
-  [/^No model selected for graph steps: (.+)$/, "建图步骤未选择模型: $1"],
+  [/^label version (\S+): (\d+)\/(\d+) entity types have no definition$/, "标签版本 $1:$3 个类型里有 $2 个没有定义"],
+  [/^label version (\S+): the scenario profile has no valid axis$/, "标签版本 $1:场景画像没有合法的轴值"],
+  [/^label version (\S+): the version cannot be read$/, "标签版本 $1:读不出版本内容"],
+  [/^The label version in effect is incomplete \(([\s\S]+)\): extract the labels again in the console; the graph in use stays as it is$/, (m, what) => `生效的标签版本不完整(${what.split("; ").map(x => translateZh(x)).join(";")}):请在控制台重新抽取标签,当前在用的图保持不变`],
+  [/^Label extraction stopped at the (type definitions|scenario profile|completeness check) step: ([\s\S]+); no label version was made and the one in effect is unchanged$/, (m, step, what) => `抽标签停在「${{"type definitions": "类型定义", "scenario profile": "场景画像", "completeness check": "完整性检查"}[step]}」这一步:${what.split("; ").map(x => translateZh(x)).join(";")};没有生成标签版本,生效中的版本不变`],
+  [/^(\d+)\/(\d+) entity types got no definition(?: \(last error (\w+)\))?$/, (m, n, total, err) => `${total} 个类型里有 ${n} 个没有拿到定义${err ? `(最后一次错误 ${err})` : ""}`],
+  [/^(\d+)\/(\d+) entity types have no definition$/, "$2 个类型里有 $1 个没有定义"],
+  [/^the scenario profile has no valid axis$/, "场景画像没有合法的轴值"],
+  [/^no answer with a valid axis \(date, version or none\)(?: \(last error (\w+)\))?$/, (m, err) => `没有拿到带合法轴值(date、version 或 none)的回答${err ? `(最后一次错误 ${err})` : ""}`],
+  [/^No model selected for graph steps: (.+)$/, (m, steps) => `建图步骤未选择模型:${steps.split(", ").map(x => translateZh(x)).join("、")}`],
   [/^Cannot append right now \((.+?)\)$/, "当前不能并入($1)"],
   [/^Extraction failed \((.+?)\): ([\s\S]*)$/, (m, name, rest) => `抽取失败(${name}):${translateZh(rest)}`],
   [/^The graph artifacts of the current version (\S+) are not on disk \((.+?)\); rebuild the graph and try again$/, "现行版本 $1 的图谱产物不在磁盘上($2),重新建图后再看"],
@@ -978,10 +1001,13 @@ const EN_ZH_PATTERNS = [
   [/^Directory “(.+?)” is already registered as (\S+)$/, "目录「$1」已经登记为 $2"],
   [/^Knowledge base “(.+?)” has no “(.+?)” selected: pick one in the console's Knowledge graph section and click Save$/, (m, kb, step) => `知识库「${kb}」还没有选择「${translateZh(step)}」:在控制台该库的「知识图谱」一栏里选一个,然后点「保存配置」`],
   [/^“(.+?)” references model (.+), which is not in the registry$/, (m, step, name) => `「${translateZh(step)}」引用的模型 ${name} 不在注册表中`],
-  [/^Structured facts failed for (\d+) units \((.+?)\): ([\s\S]*?); if retries keep failing, set KB_GRAPH_FACTS_PARTIAL_OK=1 to accept a partial release explicitly$/, "结构化事实有 $1 个单元没抽成($2):$3;重试后仍失败可设 KB_GRAPH_FACTS_PARTIAL_OK=1 明确接受部分发布"],
+  [/^Structured facts failed for (\d+) units \((.+?)\): ([\s\S]*?); successful units are stored and a rerun only redoes the failed ones$/, "结构化事实有 $1 个单元没抽成($2):$3;已成功的单元已落库,重跑只补失败的"],
+  [/^Structured facts are incomplete for (\d+) units \(still cut off after the doubled budget and the split into halves\): ([\s\S]*?); a rerun asks them again\. If they stay incomplete, make the graph units smaller$/, "结构化事实有 $1 个单元不完整(加倍预算并对半拆分后仍被截断):$2;重跑会重新抽这些单元,仍不完整就把建图单元调小"],
+  [/^(Entity extraction|Structured facts): the model provider rejected (\d+)\/(\d+) units \(content inspection \/ input length\): ([\s\S]*?); the build stops and the previous graph stays live\. Choose another model for this knowledge base, or change the documents concerned(?: \((\d+) documents\))?$/, (m, phase, n, total, ids, docs) => `${phase === "Entity extraction" ? "实体抽取" : "结构化事实"}:模型服务商拒收了 ${n}/${total} 个单元(内容审查或输入长度):${ids};本次建图停止,旧图继续提供检索。请给这个库换一个模型,或修改相关文档${docs ? `(涉及 ${docs} 份文档)` : ""}`],
   [/^The frozen chunk ledger does not match the main store: (\d+) points missing, (\d+) text fingerprints differ, (\d+) content versions differ\. This build does not start; the next check retries$/, "冻结的切片账与主库对不上:主库缺 $1 个点、正文指纹不符 $2 个、内容版本不符 $3 个。这次建图不启动,等下一轮检查重试"],
   [/^Neo4j is unavailable \((.+?)\); the build does not start so LLM calls are not wasted\. Fix Neo4j or set GRAPH_NEO4J_IMPORT_AFTER_BUILD=0$/, "Neo4j 不可用($1),建图不启动以免白跑 LLM;修好 Neo4j 或把 GRAPH_NEO4J_IMPORT_AFTER_BUILD 设为 0"],
-  [/^Entity extraction failed for (\d+)\/(\d+) units \(over (\d+%)\); successful units are stored and a rerun only redoes the failed ones\. Last error: ([\s\S]*)$/, "实体抽取有 $1/$2 个单元失败(超过 $3),已成功的单元已落库,重跑只补失败的;最后一个错误:$4"],
+  [/^Entity extraction failed for (\d+)\/(\d+) units; successful units are stored and a rerun only redoes the failed ones\. Last error: ([\s\S]*)$/, "实体抽取有 $1/$2 个单元失败,已成功的单元已落库,重跑只补失败的;最后一个错误:$3"],
+  [/^Entity extraction is incomplete for (\d+)\/(\d+) units \(still cut off at (\d+) output tokens\): ([\s\S]*?); a rerun asks them again\. If they stay cut off, make the graph units smaller$/, "实体抽取有 $1/$2 个单元不完整(加倍到 $3 个输出 token 仍被截断):$4;重跑会重新抽这些单元,仍被截断就把建图单元调小"],
   [/^Graph build interrupted by signal (\d+)$/, "建图被信号 $1 中断"],
   [/^Graph build interrupted by a stop signal \(([\s\S]+)\)$/, "建图被停止信号中断($1)"],
   [/^Chunks per extraction unit must be between (\d+) and (\d+) \(default (\d+); 1 = no merging; large values make entity extraction miss more\)$/, "每个抽取单元合并的切片数必须在 $1–$2 之间(默认 $3,1 = 不合并;过大会让实体抽取漏得多)"],
@@ -1001,6 +1027,12 @@ const EN_ZH_PATTERNS = [
   // An exception name in front of a message (a 500 from the console backend): the message itself is translated
   [/^(\w*Error): ([\s\S]+)$/, (m, name, rest) => `${name}: ${translateZh(rest)}`],
 ];
+// Kinds of picture-description failure (vlm_error_kind) in Chinese; status codes stay as they are
+const VLM_KIND_ZH = {"timeout": "超时", "answer could not be read": "回答无法读取",
+                     "answer cut off at the output limit": "回答被输出上限截断", "unknown": "原因不明"};
+function vlmReasonsZh(text) {
+  return String(text).split(", ").map(part => part.replace(/^(.+?)( ×\d+)?$/, (m, kind, times) => (VLM_KIND_ZH[kind] || kind) + (times || ""))).join("、");
+}
 function lookupPatternZh(s) {
   for (const [re, rep] of EN_ZH_PATTERNS) {
     if (re.test(s)) return s.replace(re, rep);
@@ -1064,7 +1096,8 @@ const DIAGNOSTIC_LABELS = {
   visual_output_degraded: ["{0} 处图片识别经简化重试恢复，描述已保留，逐字转录可能不完整", "{0} visual responses recovered with reduced retries; descriptions retained, transcription may be incomplete"],
   visual_output_repetitive: ["{0} 处图片识别重试后仍有重复，已保留可用结果", "{0} visual responses still repeated after retry; available results retained"],
   visual_output_empty: ["{0} 张图片模型没有给出描述，图片已入库但没有文字说明", "{0} images were left without a description: the model returned no content for them"],
-  outputs_omitted: ["{0} 个已保存的输出没有入库：类型不支持或图片损坏，其余内容已入库", "{0} saved outputs were left out (unsupported type or unreadable image); the rest is indexed"]
+  outputs_omitted: ["{0} 个已保存的输出没有入库：类型不支持或图片损坏，其余内容已入库", "{0} saved outputs were left out (unsupported type or unreadable image); the rest is indexed"],
+  images_unreadable: ["有 {0} 处内嵌图片无法读取", "{0} embedded images could not be read"]
 };
 // Length statistics alone do not establish missing or broken meaning.
 function diagnosticTone(reason) {
@@ -1103,6 +1136,7 @@ function diagnosticLabel(reason, compact = false) {
   if (compact && reason.key === "visual_output_truncated") template = en ? "Visual output limit: {0}" : "{0} 处图片识别达上限";
   if (compact && reason.key === "visual_output_empty") template = en ? "Images without a description: {0}" : "{0} 张图片无描述";
   if (compact && reason.key === "outputs_omitted") template = en ? "Outputs left out: {0}" : "{0} 个输出未入库";
+  if (compact && reason.key === "images_unreadable") template = en ? "Unreadable images: {0}" : "{0} 处图片无法读取";
   // Unknown old argument layouts fall back to the readable saved message.
   if ([...template.matchAll(/\{(\d+)\}/g)].some(m => args[+m[1]] == null)) return t(reason.message || reason.key);
   return template.replace(/\{(\d+)\}/g, (_, i) => String(args[+i]));

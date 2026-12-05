@@ -65,6 +65,8 @@ def command(kind, payload):
         ]
     if payload.get("force") and payload.get("append"):
         cmd += ["--force"]
+    if payload.get("candidate") and not payload.get("append"):
+        cmd += ["--candidate"]
     return cmd
 
 

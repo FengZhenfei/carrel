@@ -101,6 +101,22 @@ def test_missing_conflict_details_do_not_invent_a_second_reading(client):
     assert "Awaiting verification" in text
 
 
+@pytest.mark.parametrize("details", [
+    {"subject": "Pump", "property": "pressure", "value": 25},
+    {"text": "Pressure varied during the trial."},
+    {"subject": "Pump", "value": 25, "quality_state": "needs_review"},
+])
+@pytest.mark.parametrize("period", ["", "early trials"])
+def test_an_unknown_fact_time_keeps_the_document_date_separate(client, details, period):
+    row = dict(details, time_basis="unknown", period_text=period, observed="2024-08-01")
+    text = client.fact_line(row)
+    assert "time unresolved" in text
+    assert "document date 2024-08-01" in text
+    assert text.count("2024-08-01") == 1
+    if period:
+        assert period in text
+
+
 @pytest.mark.parametrize("operation", ["search", "facts"])
 def test_history_summary_is_retained_without_exposing_unqualified_values(client, operation):
     row = {"n": 1, "subject": "Pump", "property": "pressure", "value": 0, "unit": "kPa",
@@ -431,6 +447,29 @@ def test_whole_read_describes_the_indexed_representation(client, monkeypatch):
     assert result["read_extent"] == "indexed_chunks"
     assert client.TXT["indexed_extent"] in client.view_context(envelope)
     assert "read_extent" not in client.read_context("http://example", "", 5, data)
+
+
+@pytest.mark.parametrize("total,start,end", [
+    (60, 0, 65), (116, 56, 121), (132, 12, 137), (116, 57, 121), (180, 10, 92),
+])
+def test_context_range_stops_at_the_requested_end_or_eof(client, monkeypatch, total, start, end):
+    requests = []
+
+    def request(url, token, timeout, method, route, data):
+        first, last = data["chunk_from"], data["chunk_to"]
+        assert data["chunk_revision"] == "r1" and data["content_version"] == "v1"
+        assert first < total, "a pinned request beyond EOF would receive a stale-reference error"
+        requests.append((first, last))
+        rows = [{"chunk_index": i, "chunk_total": total, "content_version": "v1", "chunk_revision": "r1"}
+                for i in range(first, min(last + 1, total))]
+        return json.dumps({"sources": rows}).encode(), {}
+
+    monkeypatch.setattr(client, "request", request)
+    result = client.read_context("http://example", "", 5, {
+        "chunk_from": start, "chunk_to": end, "content_version": "v1", "chunk_revision": "r1",
+    })
+    assert [r["chunk_index"] for r in result["sources"]] == list(range(start, min(end + 1, total)))
+    assert all(last < total for _, last in requests[1:])
 
 
 def test_context_keeps_parent_sections_for_time_scope(client):

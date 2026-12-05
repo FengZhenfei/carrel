@@ -92,7 +92,11 @@ def test_an_overlong_name_is_dropped_alone_and_not_truncated():
 def _suggest_answers(type_replies: list[str]) -> list[str]:
     return ["Synthetic module specifications", "English", "You are an expert.", *type_replies,
             '{"parent_types": {"sample module": "component", "pin": "interface"}}',
-            '{"predicates": [{"name": "has_pin", "description": "d", "source_parents": ["component"], "target_parents": ["interface"]}]}']
+            '{"predicates": [{"name": "has_pin", "description": "d", "source_parents": ["component"], "target_parents": ["interface"]}]}',
+            # B1: the definitions and the profile must be answered, or no version is made
+            '{"types": {"sample module": {"definition": "a module the specification describes", "scope": "global"},'
+            ' "pin": {"definition": "a terminal of a module", "scope": "document"}}}',
+            '{"axis": "version"}']
 
 
 def test_suggest_asks_again_after_a_prose_reply_and_uses_the_json_answer():

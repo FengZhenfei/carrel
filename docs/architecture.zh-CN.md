@@ -113,16 +113,25 @@ deploy.sh             部署入口
 
 ## 定点纠正
 
-每个库在 `config/corrections/<kb_id>.yaml` 中拥有独立身份标识；编号复用时新库获得新身份。纠正记录关联审定时的图谱版本、来源单元和模式指纹，依据变化后标记待复核。记录在下一次建图时应用，支持撤销，原文切块保留。
+每个库在 `config/corrections/<kb_id>.yaml` 中拥有独立身份标识；编号复用时新库获得新身份。纠正记录关联审定时的图谱版本、来源单元和它用到的本体部分，依据变化后标记待复核。记录在下一次建图时应用，支持撤销，原文切块保留。
+
+记录在已发布的图上预览，建图时套到同样形状的图上：实体记录作用于归并之后的实体，关系记录随后作用于关系，事实记录作用于事实。`entity.separate` 按合并日志里各部分自己的名字指认合并实体的组成部分，在归并时把它们分开。只有成图里确实体现了记录的效果，执行结果才是 `applied`；否则是 `not_effective`，效果里写明原因（例如后来的合并记录又把分开的部分并到一起，或者一组冲突里多了没人核过的事实）。记录保存它用到的本体部分：类型连同祖先、作用域和定义，谓词连同定义、两端父类、单值多值和标记。本体其他地方变了，记录照样有效。
 
 | 控制台 API | 用途 |
 |---|---|
-| `GET /api/kbs/{kb_id}/corrections` | 库身份、文件修订号、记录及上次建图执行结果 |
-| `POST /api/kbs/{kb_id}/corrections/preview` | 定位目标并校验依据，不写入 |
+| `GET /api/kbs/{kb_id}/corrections` | 库身份、文件修订号、记录，以及上线版本建图时的执行结果和效果 |
+| `POST /api/kbs/{kb_id}/corrections/preview` | 定位目标并校验依据，不写入；返回目标指认的对象 |
 | `POST /api/kbs/{kb_id}/corrections` | 提交记录 |
 | `POST /api/kbs/{kb_id}/corrections/{id}/revoke` | 撤销，附 `submitted_by` 和 `reason` |
-| `GET /api/kbs/{kb_id}/graph_comparisons` | 列出版本对比；`?version=...` 获取详情 |
+| `GET /api/kbs/{kb_id}/graph_comparisons` | 列出版本对比（含候选）；`?version=...` 获取详情 |
+| `POST /api/kbs/{kb_id}/graph_candidates` | 建候选版本：不上线、可按版本检索；可带只套在这个候选上的 `records`，上线时才写进更正文件 |
+| `GET /api/kbs/{kb_id}/graph_candidates` | 候选列表：状态、建图时的上线版本、带的记录及执行结果、对比摘要 |
+| `POST /api/kbs/{kb_id}/graph_candidates/{version}/publish` | 上线核对过的候选；上线版本、文档、标签或更正文件在它建图之后变过的，拒绝 |
 
-提交字段为 `id`、`action`、`targets`、`base_graph_version`、`library_identity`、`revision`、`submitted_by` 和 `evidence`。动作支持 `entity.type`、`entity.aliases`、`entity.merge`、`entity.separate`、`entity.reject`、`relation.reject` 和 `fact.reject`；类型和别名变更另带 `value`。目标可按实体键、外部标识、文档／单元、作用域、事实属性、值、条件和时间精确定位；每个选择器必须唯一命中。同一记录编号和内容重复提交不重复写入，并发修改校验 `revision`。
+提交字段为 `id`、`action`、`targets`、`base_graph_version`、`library_identity`、`revision`、`submitted_by` 和 `evidence`。动作支持 `entity.type`、`entity.aliases`、`entity.merge`、`entity.separate`、`entity.reject`、`relation.reject`、`relation.reverse`、`relation.confirm`、`fact.reject`、`fact.confirm`、`fact.not_conflict` 和 `document.status`；类型、别名变更和文档状态另带 `value`。`relation.reverse` 把抽反方向的关系调头，时间、证据、条件、肯定否定和语气照旧；`relation.confirm`、`fact.confirm` 记下人已对照原文核过，原文说的不改；`fact.not_conflict` 写明一组冲突的全部事实，不再标成冲突，这组里多了没人核过的事实就重新标；`document.status` 设定一份文档的状态（`current`、`superseded`、`archived`、`superseded_by`、`valid_from`、`valid_until`、`note`），排在更正文件自己的 `documents` 规则之前。目标可按名字和别名、实体键、外部标识、文档／单元、作用域、关系两端的名字、事实属性、值、条件和时间精确定位；每个选择器必须唯一命中。同一记录编号和内容重复提交不重复写入，并发修改校验 `revision`。
+
+更正文件自己的 `entities` 规则：`merge`、`separate` 在归并之前起作用；`reject`、`types`、`aliases` 在归并之后作用于合并后的实体，和记录一样。删掉一个名字会删掉它所在的整个合并实体（只想去掉其中一部分，先用 `separate` 分开）；指定类型不再让归并把它和同类型的实体并到一起（需要时加一条 `merge`）。调头只覆盖核对过的那些证据：这条边多了新证据，就停在 `new_evidence`，等人再看；人已核的标记保留，并记下多出来、没人核过的单元数。
+
+检索可读保留着的版本（例如候选）：`/search` 用 `graph_versions`，`/graph/neighbors` 和 `/graph/facts` 用 `read_version`，返回里写明读的是哪一版。标签文件可以把某个谓词的端点约束设成硬约束（slot 注解 `carrel_hard_ends: true`）：不符合的关系不进图，放在 `excluded_relations` 里并写明原因；端点类型抽错的，用纠正改对类型后它就回到图里。上传的标签文件沿用它修订的那一版里与新标签相容的语料示例，也可以随上传给出 `examples`。
 
 Carrel 负责记录和执行纠正，业务解释和依据由人及后续 Agent Loop 提供。

@@ -449,6 +449,11 @@ def html_table_to_grid(html: str, *, header_row: bool = True) -> list[list[str]]
     return parsed.rows if parsed else None
 
 
+# The line under a table after which follows text the source prints and the table lacks, with no cell established
+# for it (table_repair). The chunker writes it again in every chunk of such text (chunking.split_table_text).
+SOURCE_TEXT_LABEL = "SOURCE TEXT (cell alignment unverified):"
+
+
 def html_table_spans(html: str, *, header_row: bool = True) -> list[tuple[int, int, int, int]]:
     """Source-declared (row, column, row span, column span), without changing the grid."""
     parsed = _parse_html_table(html, header_row=header_row)

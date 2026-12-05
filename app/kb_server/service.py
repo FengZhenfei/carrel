@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -375,8 +376,9 @@ def _graph_build_info(con, kb_id: str, collection: str = "") -> dict[str, Any] |
             info["counts"] = summary.get("counts")
             info["resolution"] = summary.get("resolution")
             info["counts_at"] = done_row["finished_at"] or done_row["started_at"]
-            # Units / documents whose extraction failed: at <=5% the build still completes, but it has to be
-            # visible on the status card (health check R3)
+            # Units / documents whose extraction failed: builds published before 2026-11-26 could complete with up
+            # to 5% of them, which has to stay visible on the status card (health check R3); since zero tolerance a
+            # failed unit stops the build
             extract = ((summary.get("stats") or {}).get("extract") or {})
             info["extract_failed_units"] = extract.get("failed_units")
             info["extract_failed_documents"] = extract.get("failed_documents") or []
@@ -994,8 +996,11 @@ def delete_kb(kb_id: str) -> dict[str, Any]:
     _KB_DELETING.add(kb_id)
     try:
         if os.getenv('KB_RUNTIME') == 'container':
-            from kb_runtime.queue import cancel_graph
-            cancel_graph(kb_id)
+            # with its candidates' requests settled first, as for a pause: the deletion that follows can still be
+            # refused (another library's build holds the lock, a build or a parse job will not stop) and leave the
+            # library as it was, and a cancelled candidate's request would then hold its ids with no candidate to
+            # see (2026-12-02 review of batch 13)
+            _cancel_queued_graph(settings(), kb_id)
         _forget_graph_json(kb_id)
         return delete_kb_now(settings(), kb_id=kb_id)
     except PartialDeleteError as exc:
@@ -1052,6 +1057,22 @@ def unenroll(kb_id: str) -> dict[str, Any]:
         discovery.mark_inactive(con, kb_id, reason="unenrolled")
         run_id = db.begin_run(con, "web-unenroll", note=f"unenroll {row['source_root']}")
         con.commit()
+    # In the container runtime the library's graph requests still in its queue go first, before the runtime can
+    # take one: started on a closed library it fails on the unknown source before it reaches the build, and a
+    # candidate's request then stayed behind with its record ids taken and no candidate to see (2026-12-02 review
+    # of batch 12). Settled as a pause settles them; a running build is still stopped below as before
+    graph_queue_cancelled, graph_queue_error = False, None
+    if os.getenv('KB_RUNTIME') == 'container':
+        try:
+            graph_queue_cancelled = _cancel_queued_graph(cfg, kb_id)
+        except Exception as exc:
+            # The queue could not be written (its lock held past its timeout): the rest of the close still runs and
+            # the failure is reported, as for a running build that cannot be stopped. The library is closed by now, so
+            # a close tried again returns at once and would never finish the steps below (2026-12-02 review of batch
+            # 13). A candidate left queued is withdrawn by the build command when the runtime starts it on the closed
+            # library
+            graph_queue_error = repr(exc)
+            print(f"[unenroll] {kb_id}: the runtime's graph queue could not be settled: {exc!r}", flush=True)
     # Closing = stopping work, not deleting data: queued jobs are voided, and the running one exits on its
     # own at the next phase boundary once it sees the cancel flag. Indexed content merely enters the
     # deactivated retention period and revives as-is on re-enabling; files that were not fully parsed are
@@ -1085,6 +1106,8 @@ def unenroll(kb_id: str) -> dict[str, Any]:
     kick_worker()
     return {"kb_id": kb_id, "files_delete_queued": deleted, "delete_jobs": jobs,
             "stopped_jobs": stopped, "stopped_graph": graph_stopped,
+            **({"graph_queue_cancelled": True} if graph_queue_cancelled else {}),
+            **({"graph_queue_error": graph_queue_error} if graph_queue_error else {}),
             "retention_days": cfg.qdrant_inactive_retention_days}
 
 
@@ -1231,7 +1254,8 @@ def graph_schema_linkml(kb_id: str, version_id: str) -> dict[str, Any]:
     return {"filename": f"{kb_id}-{wanted}.linkml.yaml", "text": dump_linkml(entry["linkml"])}
 
 
-def upload_graph_schema(kb_id: str, text: str | bytes, *, adopt: bool = False) -> dict[str, Any]:
+def upload_graph_schema(kb_id: str, text: str | bytes, *, adopt: bool = False,
+                        examples: str | None = None) -> dict[str, Any]:
     """上传 LinkML 模式(插件审定的本体、手写的模式)入环;adopt=True 直接生效(下一次建图按它)。
     校验不过的返回 422 并带全部错误;读取时丢掉的部分作为 warnings 返回。"""
     from kb_pipeline.graph.schema_flow import register_uploaded_schema
@@ -1251,7 +1275,7 @@ def upload_graph_schema(kb_id: str, text: str | bytes, *, adopt: bool = False) -
         config = discovery.get_config(con, kb_id)
     source = discovery.build_source(cfg.mirror_root, str(row["source_root"]), config,
                                     kb_id=kb_id, collection=str(row["collection"]))
-    result = register_uploaded_schema(cfg, source, text, adopt=adopt)
+    result = register_uploaded_schema(cfg, source, text, adopt=adopt, examples=examples)
     with db.connect(cfg.state_db) as con:
         merged = dict(discovery.DEFAULTS)
         merged.update(_dir_defaults(con, kb_id))
@@ -1431,10 +1455,16 @@ def update_kb_config(kb_id: str, updates: dict[str, Any]) -> dict[str, Any]:
             if isinstance(task, dict) and task.get("status") == "completed":
                 task["acknowledged"] = True
                 db.set_app_config(con, SUGGEST_TASK_PREFIX + kb_id, task)
+    warnings = []
     if updates.get("graph_enabled") is False:
         if os.getenv('KB_RUNTIME') == 'container':
-            from kb_runtime.queue import cancel_graph
-            cancel_graph(kb_id)
+            try:
+                _cancel_queued_graph(cfg, kb_id)
+            except Exception as exc:
+                # as when closing the library: the label task and the build are still stopped below; a candidate
+                # left queued is withdrawn by the build when it refuses the graph that is off
+                print(f"[config] {kb_id}: the runtime's graph queue could not be settled: {exc!r}", flush=True)
+                warnings.append("The graph is off, but cancellation of queued builds could not be confirmed. Check the queue before turning the graph back on.")
         from .schema_tasks import cancel, summary
         with db.connect(cfg.state_db) as con:
             task = summary(con, kb_id)
@@ -1451,7 +1481,7 @@ def update_kb_config(kb_id: str, updates: dict[str, Any]) -> dict[str, Any]:
     # status, no more nagging.
     if requeued_cfg:
         kick_worker()
-    return {"config": saved, "warnings": []}
+    return {"config": saved, "warnings": warnings}
 
 
 def pause_parsing(kb_id: str) -> dict[str, Any]:
@@ -1516,12 +1546,13 @@ BATCH_OOM_SCORE = ["/bin/sh", "-c", '{ echo 200 > /proc/self/oom_score_adj; } 2>
 
 
 def _spawn_graph_build(cfg: Settings, kb_id: str, *, graph_version: str | None = None,
-                       append: bool = False, force: bool = False) -> dict[str, Any]:
+                       append: bool = False, force: bool = False, candidate: bool = False) -> dict[str, Any]:
     if os.getenv("KB_RUNTIME") == "container":
         from kb_runtime.queue import enqueue
-        request_id = enqueue("graph-build", {"kb_id": kb_id, "graph_version": graph_version, "append": append, "force": force})
+        payload = {"kb_id": kb_id, "graph_version": graph_version, "append": append, "force": force}
+        request_id = enqueue("graph-build", {**payload, **({"candidate": True} if candidate else {})})
         return {"started": True, "queued": True, "request_id": request_id, "detached": "container-runtime",
-                "resumed": graph_version, "append": append}
+                "resumed": None if candidate else graph_version, "append": append, "candidate": candidate}
     base_dir = cfg.state_db.parent.parent.parent
     py = base_dir / "app" / ".venv" / "bin" / "python"
     env_file = os.environ.get("KB_ENV_FILE") or str(base_dir / "config" / "knowledge-base.env")
@@ -1534,6 +1565,8 @@ def _spawn_graph_build(cfg: Settings, kb_id: str, *, graph_version: str | None =
         build_cmd += ["--graph-version", graph_version, "--allow-existing-graph-version"]
     if append and force:
         build_cmd += ["--force"]          # carrying on an append that stopped midway: append even without new changes
+    if candidate:
+        build_cmd += ["--candidate"]      # not published: people check it, then publish it (graph.candidates)
     # A graph build easily runs for hours. A child spawned by a plain Popen stays in carrel-web's cgroup,
     # and with systemd's default KillMode=control-group every web restart (deploy, config change) would
     # take the running build down with it. So first try systemd-run to start it in a separate transient
@@ -1594,8 +1627,7 @@ def pause_graph_build(kb_id: str) -> dict[str, Any]:
         ).fetchone()
     if latest is None or str(latest["status"]) != "running":
         if os.getenv('KB_RUNTIME') == 'container':
-            from kb_runtime.queue import cancel_graph
-            if cancel_graph(kb_id):
+            if _cancel_queued_graph(cfg, kb_id):
                 with db.connect(cfg.state_db) as con:
                     discovery.set_config(con, kb_id, {'graph_paused': True})
                 return {'stopped': True, 'paused': True}
@@ -1615,10 +1647,36 @@ def pause_graph_build(kb_id: str) -> dict[str, Any]:
     with db.connect(cfg.state_db) as con:
         discovery.set_config(con, kb_id, {"graph_paused": True})
     if os.getenv('KB_RUNTIME') == 'container':
-        from kb_runtime.queue import cancel_graph
-        cancel_graph(kb_id)
+        _cancel_queued_graph(cfg, kb_id)
     result["cache_entries"] = graph_cache_entries(cfg, str(row["collection"]))
     return result
+
+
+def _cancel_queued_graph(cfg: Settings, kb_id: str) -> bool:
+    """Cancel the library's graph requests in the container runtime's queue. A cancelled candidate's request goes with
+    it while the candidate has no build record, as when its dispatch fails: kept, its record ids stayed taken with no
+    candidate to see (2026-12-02 review of the joint-review fixes, item 1). A candidate that has a record keeps its
+    request; other libraries' requests are not touched. Returns whether anything was cancelled.
+    The requests are withdrawn under the queue's write lock before anything is cancelled: when a withdraw fails,
+    nothing is cancelled, and a request still queued is withdrawn by the build that cannot run; cancelled first, a
+    failed withdraw left a request no build would ever settle (2026-12-02 review of batch 13)."""
+    from types import SimpleNamespace
+
+    from kb_pipeline.graph.candidates import withdraw_request
+    from kb_runtime.queue import cancel_graph
+
+    def settle(payloads: list[dict[str, Any]]) -> None:
+        versions = [str(p["graph_version"]) for p in payloads if p.get("candidate") and p.get("graph_version")]
+        if not versions:
+            return
+        with db.connect(cfg.state_db) as con:
+            row = con.execute("SELECT collection FROM kb_sources WHERE kb_id=?", (kb_id,)).fetchone()
+        if row is not None:
+            source = SimpleNamespace(kb_id=kb_id, collection=str(row["collection"]))
+            for version in versions:
+                withdraw_request(cfg, source, version)
+
+    return bool(cancel_graph(kb_id, settle=settle))
 
 
 def graph_cache_entries(cfg, collection: str) -> int:
@@ -1656,14 +1714,16 @@ def _graph_action_gate(con, cfg: Settings, kb_id: str):
     effective.update(config)
     if not effective.get("graph_enabled"):
         raise ValueError("The knowledge graph is not turned on")
-    from kb_pipeline.graph.build import GRAPH_LLM_STEPS, default_graph_llm
+    from kb_pipeline.graph.build import GRAPH_LLM_STEPS, GRAPH_STEP_LABELS, GRAPH_TUNE_STEP
+    from kb_pipeline.graph.schema_flow import needs_label_extraction
 
     chosen = config.get("graph_llm") or {}
-    missing = [s for s in GRAPH_LLM_STEPS if not str(chosen.get(s) or "").strip()]
-    if missing and default_graph_llm(con) is None:
-        # Unselected slots follow default_graph_llm (the default name, or the only model in the registry);
-        # only block when even that fallback is missing
-        raise ValueError(f"No model selected for graph steps: {', '.join(missing)}")
+    # Every step needs its own model and none has a default (F22, user decision 2026-11-26); a knowledge base
+    # without labels extracts them first, so its build needs the label model too
+    steps = GRAPH_LLM_STEPS + ((GRAPH_TUNE_STEP,) if needs_label_extraction(config) else ())
+    missing = [s for s in steps if not str(chosen.get(s) or "").strip()]
+    if missing:
+        raise ValueError(f"No model selected for graph steps: {', '.join(GRAPH_STEP_LABELS.get(s, s) for s in missing)}")
     latest = con.execute(
         "SELECT * FROM graph_builds WHERE kb_id=? ORDER BY started_at DESC LIMIT 1", (kb_id,)
     ).fetchone()
@@ -1724,7 +1784,9 @@ def trigger_graph_build(kb_id: str, *, mode: str = "build") -> dict[str, Any]:
     cfg = settings()
     with db.connect(cfg.state_db) as con:
         _row, _config, latest = _graph_action_gate(con, cfg, kb_id)
-        halted = latest is not None and str(latest["status"]) in ("cancelled", "failed")
+        # a candidate that stopped is not carried on by "Build" / "Run": resumed that way it was published unchecked
+        halted = (latest is not None and str(latest["status"]) in ("cancelled", "failed")
+                  and not (json.loads(latest["manifest_json"] or "{}").get("intent") or {}).get("candidate"))
         run_new = mode == "run" and not halted
         # Last build stopped midway (paused / failed), config and corpus unchanged, and some phases really
         # completed: resume the same version and skip the completed phases. Otherwise start a new version
@@ -1744,15 +1806,21 @@ def trigger_graph_build(kb_id: str, *, mode: str = "build") -> dict[str, Any]:
             elif (_paused_cache_reuse(con, kb_id, latest)["cache_reusable"]
                     and db.graph_phases_done(con, str(latest["graph_build_id"]))):
                 resume_version = str(latest["graph_version"])
+        decision = None
+        if run_new:
+            source = discovery.build_source(cfg.mirror_root, str(_row["source_root"]),
+                                            {**_config, "graph_paused": False}, kb_id=kb_id,
+                                            collection=str(_row["collection"]))
+            decision = _graph_run_decision(cfg, kb_id, source)
+        # B1: a full build with an incomplete label version is refused before anything changes: the refusal
+        # used to come after the pause below was cleared and committed (landing review 2026-11-26)
+        if (decision["kind"] == "build") if run_new else not resume_append:
+            _refuse_incomplete_labels(_config)
         # "Resume build / Rebuild now" is an explicit intent to resume, so clear the pause mark along the way
         # -- otherwise once this run finishes, the auto-rebuild side still treats the KB as paused.
         if discovery.get_config(con, kb_id).get("graph_paused"):
             discovery.set_config(con, kb_id, {"graph_paused": None})
     if run_new:
-        source = discovery.build_source(cfg.mirror_root, str(_row["source_root"]),
-                                        {**_config, "graph_paused": False}, kb_id=kb_id,
-                                        collection=str(_row["collection"]))
-        decision = _graph_run_decision(cfg, kb_id, source)
         if decision["kind"] == "build":
             return _spawn_graph_build(cfg, kb_id)
         if decision["kind"] == "append":
@@ -1764,6 +1832,82 @@ def trigger_graph_build(kb_id: str, *, mode: str = "build") -> dict[str, Any]:
     if resume_append:
         return _spawn_graph_build(cfg, kb_id, append=True, force=True)
     return _spawn_graph_build(cfg, kb_id, graph_version=resume_version)
+
+
+def start_graph_candidate(kb_id: str, *, records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A candidate graph version (governance foundation, item 7): a full build that is not published, readable by
+    version (search graph_versions / read_version), with its comparison report kept, and the correction records it
+    carries applied to it only. Publish it with publish_graph_candidate once it has been checked."""
+    from kb_pipeline.graph.build import default_graph_version
+    from kb_pipeline.graph.candidates import write_request
+    from kb_server import governance
+
+    cfg = settings()
+    with db.connect(cfg.state_db) as con:
+        row, config, _ = _graph_action_gate(con, cfg, kb_id)
+        _refuse_incomplete_labels(config)
+    prepared = governance.candidate_records(cfg, kb_id, records or [])
+    source = discovery.build_source(cfg.mirror_root, str(row["source_root"]), config, kb_id=kb_id,
+                                    collection=str(row["collection"]))
+    version = default_graph_version(source)
+    request = write_request(cfg, source, version, prepared)
+    try:
+        started = _spawn_graph_build(cfg, kb_id, graph_version=version, candidate=True)
+    except BaseException:
+        # the build was never dispatched (a build already running, the queue refusing it): the request goes again,
+        # so its records and the evidence they carry do not stay behind and hold their ids (2026-12-02 joint review,
+        # item 6)
+        request.unlink(missing_ok=True)
+        raise
+    return {**started, "graph_version": version, "records": [r["id"] for r in prepared]}
+
+
+def graph_candidates(kb_id: str) -> dict[str, Any]:
+    """The candidate versions of a library, newest first: state, what each was built against, the records it
+    carries and their outcomes, and its comparison with the published version."""
+    cfg = settings()
+    out = []
+    with db.connect(cfg.state_db) as con:
+        rows = con.execute("SELECT graph_version, status, started_at, finished_at, manifest_json FROM graph_builds "
+                           "WHERE kb_id = ? ORDER BY started_at DESC", (kb_id,)).fetchall()
+    for row in rows:
+        manifest = json.loads(row["manifest_json"] or "{}")
+        intent = manifest.get("intent") or {}
+        if not intent.get("candidate"):
+            continue
+        meta = manifest.get("candidate") or {}
+        comparison = manifest.get("comparison") or {}
+        out.append({"graph_version": str(row["graph_version"]), "status": str(row["status"]),
+                    "started_at": row["started_at"], "finished_at": row["finished_at"],
+                    "published": bool(intent.get("publish")), "published_info": manifest.get("published"),
+                    "baseline": meta.get("baseline"), "records": list(meta.get("records") or []),
+                    "outcomes": {k: v for k, v in (manifest.get("correction_records") or {}).items()
+                                 if k in set(meta.get("records") or [])},
+                    "comparison": {k: comparison.get(k) for k in ("status", "review_required", "changed_inputs")}})
+    return {"kb_id": kb_id, "candidates": out}
+
+
+def publish_graph_candidate(kb_id: str, graph_version: str) -> dict[str, Any]:
+    """Publish a candidate that people checked; refused, with the reason, when the published version, the documents,
+    the labels or the corrections file changed since it was built."""
+    from kb_pipeline.graph.candidates import publish_candidate
+    from kb_server import governance
+
+    cfg = settings()
+    with db.connect(cfg.state_db) as con:
+        _graph_action_gate(con, cfg, kb_id)
+    source_key, source = governance._source(cfg, kb_id)
+    return publish_candidate(cfg, source_key=source_key, source=source, graph_version=graph_version)
+
+
+def _refuse_incomplete_labels(config: dict[str, Any]) -> None:
+    """B1 (user decision 2026-11-26): a full build reuses only a complete label version; say so before spawning
+    anything. An append keeps the labels the live graph was built with and is not refused."""
+    from kb_pipeline.graph.schema_flow import LabelsIncomplete, active_version_problems
+
+    problems = active_version_problems(config)
+    if problems:
+        raise ValueError(str(LabelsIncomplete(problems)))
 
 
 def graph_corpus_stats(kb_id: str) -> dict[str, Any]:
@@ -2334,7 +2478,8 @@ def reveal_llm_key(name: str) -> dict[str, str]:
 
 def _mask(row) -> dict[str, Any]:
     return {
-        "name": str(row["name"]),
+        "name": str(row["name"]),  # stable key used by KBs, running jobs and legacy clients
+        "display_name": str(row["display_name"] or row["name"]),
         "base_url": str(row["base_url"]),
         "model_id": str(row["model_id"]),
         "max_input_tokens": row["max_input_tokens"] if "max_input_tokens" in row.keys() else None,
@@ -2466,6 +2611,13 @@ def _probe_llm(base_url: str, api_key: str, model_id: str, protocol: str = "open
     request.accept()
 
 
+def _llm_label_taken(con, label: str, key: str) -> bool:
+    return con.execute(
+        "SELECT 1 FROM llm_registry WHERE COALESCE(display_name, name)=? AND name<>?",
+        (label, key),
+    ).fetchone() is not None
+
+
 def save_llm(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "").strip()
     base_url = str(payload.get("base_url") or "").strip()
@@ -2481,8 +2633,24 @@ def save_llm(payload: dict[str, Any]) -> dict[str, Any]:
     cfg = settings()
     clear_key = bool(payload.get("clear_api_key"))
     api_key = "" if clear_key else str(payload.get("api_key") or "")
+    # The console sends the original registry key on edit and null on create.
+    # Clients that omit original_name retain the existing upsert-by-key contract.
+    creating = "original_name" in payload and payload["original_name"] is None
+    key = name if creating else payload.get("original_name", name)
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("Model settings changed; refresh and try again")
     with db.connect(cfg.state_db) as con:
-        existing = db.get_llm(con, name)
+        existing = db.get_llm(con, key)
+        if creating and existing is not None:
+            # A renamed model may still own the old key after freeing its display name.
+            key = uuid.uuid4().hex
+            existing = None
+        elif "original_name" in payload and not creating and existing is None:
+            raise ValueError("Model settings changed; refresh and try again")
+        old_label = (existing["display_name"] or key) if existing is not None else None
+        label = name if "original_name" in payload or existing is None else old_label
+        if _llm_label_taken(con, label, key):
+            raise ValueError("This model name is already in use")
     stored_key = str(existing["api_key"] or "") if existing is not None else ""
     multimodal = payload.get("multimodal", bool(existing["multimodal"]) if existing is not None else False)
     concurrency = payload.get("concurrency", int(existing["concurrency"]) if existing is not None else 1)
@@ -2492,7 +2660,7 @@ def save_llm(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Concurrency must be an integer from 1 to 256")
     if not multimodal and existing is not None:
         with db.connect(cfg.state_db) as con:
-            if any(discovery.get_config(con, str(row["kb_id"])).get("vlm_model") == name
+            if any(discovery.get_config(con, str(row["kb_id"])).get("vlm_model") == key
                    for row in discovery.known_sources(con)):
                 raise ValueError("This model is selected for image descriptions; select another model before disabling multimodal")
     # Old API clients may omit the new field. Preserve it only for the same
@@ -2519,29 +2687,42 @@ def save_llm(payload: dict[str, Any]) -> dict[str, Any]:
     # so it does not hold the state database's write lock while parse and graph build writes wait
     _probe_llm(base_url, "" if clear_key else (api_key or stored_key), model_id, protocol, multimodal=multimodal)
     with db.connect(cfg.state_db) as con:
+        con.execute("BEGIN IMMEDIATE")
+        if db.get_llm(con, key) != existing:
+            raise ValueError("Model settings changed; refresh and try again")
+        if _llm_label_taken(con, label, key):
+            raise ValueError("This model name is already in use")
         if protocol != "openai":
             for row in discovery.known_sources(con):
-                if discovery.get_config(con, str(row["kb_id"])).get("vlm_model") == name:
+                if discovery.get_config(con, str(row["kb_id"])).get("vlm_model") == key:
                     raise ValueError("Multimodal models require the OpenAI-compatible protocol")
         db.upsert_llm(
             con,
-            name=name,
+            name=key,
             base_url=base_url,
             api_key=api_key,
             model_id=model_id,
+            notes=existing["notes"] if existing is not None else "",
             protocol=protocol,
             max_input_tokens=max_input,
             multimodal=multimodal,
             concurrency=concurrency,
         )
+        if label != old_label and (existing is not None or label != key):
+            con.execute("UPDATE llm_registry SET display_name=? WHERE name=?", (label, key))
         if clear_key:
-            con.execute("UPDATE llm_registry SET api_key='' WHERE name=?", (name,))
+            con.execute("UPDATE llm_registry SET api_key='' WHERE name=?", (key,))
+        saved = db.get_llm(con, key)
+        if existing is not None and label != old_label and all(
+            saved[k] == existing[k] for k in saved.keys() if k not in ("display_name", "updated_at")
+        ):
+            return _mask(saved)  # A label edit alone does not retry failed files.
         from kb_pipeline.parsers.errors import FAILURE_SCOPE_VLM
         vlm_kb_ids = [
             str(r["kb_id"])
             for r in discovery.known_sources(con)
             if str(r["status"]) == "active"
-            and discovery.get_config(con, str(r["kb_id"])).get("vlm_model") == name
+            and discovery.get_config(con, str(r["kb_id"])).get("vlm_model") == key
         ]
         requeued_cfg = sum(
             requeue_config_failed_files(
@@ -2549,7 +2730,7 @@ def save_llm(payload: dict[str, Any]) -> dict[str, Any]:
             )
             for kid in vlm_kb_ids
         )
-        result = _mask(db.get_llm(con, name))
+        result = _mask(saved)
     if requeued_cfg:
         kick_worker()
     return result
@@ -2595,6 +2776,20 @@ def init_state() -> None:
     cfg = settings()
     db.init_db(cfg.state_db)
     recover_interrupted(cfg)
+    # a candidate publish the last process left midway: completed or undone before the console serves (each graph
+    # operation also does it first, under the build lock)
+    # in the background: the stores may still be starting, and the console comes up meanwhile
+    import threading
+    from kb_pipeline.graph.candidates import recover_publishes
+
+    def recover() -> None:
+        try:
+            for done in recover_publishes(cfg):
+                print(f"[web] interrupted candidate publish: {done}", flush=True)
+        except Exception as exc:
+            print(f"[web] interrupted candidate publishes not recovered at start: {exc!r}", flush=True)
+
+    threading.Thread(target=recover, name="recover-publishes", daemon=True).start()
 
 
 # ── service restarts ────────────────────────────────────────────────────

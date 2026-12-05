@@ -16,7 +16,7 @@ from typing import Any
 from openai import DefaultHttpxClient, OpenAI, omit
 
 from ..llm_compat import CompatibleRequest, generation_parameters, sdk_arguments
-from ..parsers.errors import JobCancelled, service_unreachable
+from ..parsers.errors import JobCancelled, ServiceUnreachable, service_unreachable
 from .images import DEFAULT_MAX_PIXELS
 from .images import image_data_url as _image_data_url
 
@@ -136,6 +136,20 @@ def prompt_with_language(custom: str | None, language: str | None) -> str:
     return (f"{base}\n\nOutput language: {lang}. Write title, summary, facts and keywords in {lang} "
             "(proper nouns, part numbers and code stay as they are); text_verbatim is always transcribed "
             "as it appears, never translated.")
+
+
+def vlm_error_kind(exc: BaseException) -> str:
+    """What a failed picture description is recorded as, everywhere (log, block, job, failure record): the status
+    code, a timeout or the exception's type. Never the message: a service's error body can repeat the credentials
+    or the text that was sent."""
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"HTTP {status}"
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "timeout"
+    return type(exc).__name__
 
 
 EMPTY_RESULT: dict[str, Any] = {
@@ -564,7 +578,7 @@ def caption_image(
         # output limit or could not be read. That is a missing description, the same as a failed request,
         # and the document is held back and retried like one (parse_job). A complete answer with every field
         # empty is different: the model looked and said nothing; it stays, and the chunk check reports it.
-        data["error"] = "no description: the answer " + ("was cut off at the output limit" if data["vlm_truncated"] else "could not be read")
+        data["error"] = "answer cut off at the output limit" if data["vlm_truncated"] else "answer could not be read"
         print(f"[vlm] caption failed image={image_path} {data['error']}", flush=True)
     # An explicit, confident decoration classification is a complete result, even without text.
     # Empty unknown images and degraded transcriptions still need a future full attempt.
@@ -651,24 +665,24 @@ def caption_images_parallel(
             try:
                 results[job_id] = future.result()
             except Exception as exc:
+                # The one exit for a failed description: from here on only the kind travels (log, result, block,
+                # job, failure record), never the exception's text, which can carry the service's answer
+                kind = vlm_error_kind(exc)
                 if service_unreachable(exc):
                     # The model service cannot be reached: the remaining images need not be tried, the whole
                     # run stops; the worker then returns the job to the queue until the service is ready
-                    print(f"[vlm] endpoint unreachable, caption run stopped at {completed}/{len(jobs)}: {exc!r}", flush=True)
+                    print(f"[vlm] endpoint unreachable, caption run stopped at {completed}/{len(jobs)}: {kind}", flush=True)
                     executor.shutdown(wait=True, cancel_futures=True)
-                    raise
+                    raise ServiceUnreachable(f"picture model unreachable: {kind}") from None
                 # This used to swallow the exception whole into results[job_id]["error"] and stop
                 # there: the log only carried the upstream summary vlm_failed=N/M, and nobody could
                 # see the real cause. Yet one failed image is enough to keep a whole document out of
                 # the index (VLM_FAILURE_RETRY_RATIO defaults to 0.001 = zero tolerance), so "some
                 # document retries repeatedly and finally fails" became a fault with no clue at all.
-                print(
-                    f"[vlm] caption failed image={image_by_id.get(job_id, job_id)} {exc!r}",
-                    flush=True,
-                )
+                print(f"[vlm] caption failed image={image_by_id.get(job_id, job_id)} {kind}", flush=True)
                 failed = dict(EMPTY_RESULT)
                 failed["confidence"] = "low"
-                failed["error"] = repr(exc)
+                failed["error"] = kind
                 results[job_id] = failed
             for alias, _, _, _ in group[1:]:
                 results[alias] = copy.deepcopy(results[job_id])

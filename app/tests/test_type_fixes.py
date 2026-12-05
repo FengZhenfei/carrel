@@ -263,6 +263,82 @@ def test_notes_do_not_renumber_the_other_blocks_of_a_deck(tmp_path):
     assert [b.block_id for b in blocks] == ["mineru-pptx-text-00001", "mineru-pptx-note-00001", "mineru-pptx-table-00002"]
 
 
+LONG_NOTE = "".join(f"第{n}点：这一部分的讲解要结合客户的实际部署情况展开说明，并给出可以核对的数字。" for n in range(1, 25))
+
+
+def slide_chunks(tmp_path, content, max_tokens=120):
+    _, slides = deck(tmp_path, content)
+    return [c for c in chunks_of(slides, max_tokens=max_tokens) if c.block.block_type == "slide"]
+
+
+def test_every_chunk_that_starts_inside_long_speaker_notes_says_so(tmp_path):
+    chunks = slide_chunks(tmp_path, [
+        {"type": "text", "text": "部署方案", "page_idx": 0, "text_level": 2},
+        {"type": "text", "text": "三种部署方式的对比。", "page_idx": 0},
+        {"type": "page_footnote", "text": LONG_NOTE, "page_idx": 0},
+    ])
+    assert len(chunks) > 2
+    assert "部署方案" in chunks[0].text and "\nSPEAKER NOTES:\n" in chunks[0].text
+    for chunk in chunks[1:]:
+        assert chunk.text.startswith("SPEAKER NOTES:\n") and chunk.text.count("SPEAKER NOTES:") == 1
+        assert chunk.token_count <= 120 + 5                       # the repeated line costs a few tokens
+    # the notes themselves are all still there, cut where they were cut before
+    assert all(line in LONG_NOTE for c in chunks[1:] for line in c.text.splitlines()[1:] if line)
+
+
+def test_slides_without_notes_or_with_short_notes_keep_their_chunks(tmp_path):
+    body_only = slide_chunks(tmp_path, [{"type": "text", "text": "定价", "page_idx": 0},
+                                        {"type": "text", "text": LONG_NOTE, "page_idx": 0}])
+    assert len(body_only) > 1 and not any("SPEAKER NOTES" in c.text for c in body_only)
+    short = slide_chunks(tmp_path, [{"type": "text", "text": "定价", "page_idx": 0},
+                                    {"type": "page_footnote", "text": "只讲年费，不讲折扣。", "page_idx": 0}])
+    assert [c.text for c in short] == ["TITLE: deck.pptx slide 1\n定价\nSPEAKER NOTES:\n只讲年费，不讲折扣。"]
+
+
+def test_a_body_line_that_reads_like_the_marker_is_not_taken_for_notes(tmp_path):
+    # Without notes the parser gives no boundary, so slide text that happens to contain the words stays as it is
+    chunks = slide_chunks(tmp_path, [{"type": "text", "text": "SPEAKER NOTES:\n" + LONG_NOTE, "page_idx": 0}])
+    assert len(chunks) > 1 and sum(c.text.count("SPEAKER NOTES:") for c in chunks) == 1
+
+
+def test_a_teaching_slide_that_shows_the_marker_in_its_body_labels_only_the_real_notes(tmp_path):
+    # Codex's case: the body explains the format with a literal "SPEAKER NOTES:" line, real notes follow at the end
+    body = "\n".join(["演示文稿的备注格式举例：", "SPEAKER NOTES:", "下面这一行是举例，不是本页的备注。"] +
+                     [f"正文第{n}句：讲解幻灯片的结构，说明标题、要点和图示怎样排布，每一部分都要写清楚。" for n in range(1, 40)])
+    notes = "".join(f"备注第{n}句：提醒讲者先问听众是否用过演示软件，再展开讲解后面的步骤。" for n in range(1, 30))
+    _, slides = deck(tmp_path, [{"type": "text", "text": body, "page_idx": 0},
+                                {"type": "page_footnote", "text": notes, "page_idx": 0}])
+    chunks = [c for c in chunks_of(slides, max_tokens=400) if c.block.block_type == "slide"]
+    assert len(chunks) >= 4
+    labelled = [c for c in chunks if c.text.startswith("SPEAKER NOTES:\n")]
+    body_only = [c for c in chunks if "备注第" not in c.text]
+    assert len(body_only) >= 2 and not any(c.text.startswith("SPEAKER NOTES:\n") for c in body_only)
+    # every chunk that starts inside the real notes says so, and only those
+    for c in chunks:
+        first = next(l for l in c.text.splitlines() if l and not l.startswith(("TITLE:", "SPEAKER NOTES:")))
+        assert c.text.startswith("SPEAKER NOTES:\n") == first.startswith("备注第")
+    assert labelled
+
+
+def test_a_file_whose_chunk_text_does_not_change_keeps_its_chunk_ids(tmp_path):
+    # notes_from only steers chunking: with short notes nothing is labelled, and the ids are those of a parse
+    # without the field; a real layout change still changes them
+    _, slides = deck(tmp_path, [{"type": "text", "text": "定价", "page_idx": 0},
+                                {"type": "page_footnote", "text": "只讲年费，不讲折扣。", "page_idx": 0},
+                                {"type": "text", "text": "路线图", "page_idx": 1}])
+    assert "notes_from" in slides[0].metadata
+    with_field = [c.chunk_uid for c in chunks_of(slides)]
+    plain = [replace_metadata(b, {k: v for k, v in b.metadata.items() if k != "notes_from"}) for b in slides]
+    assert [c.chunk_uid for c in chunks_of(plain)] == with_field
+    moved = [replace_metadata(b, {**b.metadata, "section_path": ["别的标题"]}) for b in slides]
+    assert [c.chunk_uid for c in chunks_of(moved)] != with_field
+
+
+def replace_metadata(block, metadata):
+    from dataclasses import replace
+    return replace(block, metadata=metadata)
+
+
 # ---------------------------------------------------------------- N3: footnotes and endnotes of a Word file
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 

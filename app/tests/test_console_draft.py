@@ -72,6 +72,8 @@ const definitions = ['renderConfig', 'parseFormValues', 'requireInt', 'collectPa
   'rebuildProgressParts', 'vlmOptions', 'parseAction', 'graphAction', 'renderPipelineActions'].map(definition).join('\n');
 const saveStart = source.indexOf('$("#cfg-save").addEventListener');
 const saveHandler = source.slice(saveStart, source.indexOf('\n});', saveStart) + 4);
+const toggleStart = source.indexOf('$("#sel-toggle").addEventListener');
+const toggleHandler = source.slice(toggleStart, source.indexOf('\n});', toggleStart) + 4);
 const harness = `
 let formBase = null, schemaResultApplied = '', buildStarting = false, graphPendingAction = '';
 const draftCache = new Map(), elements = new Map(), calls = [], notices = [];
@@ -99,9 +101,11 @@ const refreshSchemaTaskResult = () => {}, refreshTab = () => {}, remember = () =
 const refreshOverview = async () => {}, llmOptions = () => '', restoreDraft = () => false;
 const setSchemaView = () => { state.graphSchema = {dirty: false, active: ''}; };
 const toast = msg => notices.push(msg);
+const confirmDialog = async () => true;
+let writeResult = {};
 let read = async path => path === '/llms' ? models : {};
 async function api(path, options) {
-  if (options) { calls.push({path, ...options}); return {}; }
+  if (options) { calls.push({path, ...options}); return writeResult; }
   return read(path);
 }
 `;
@@ -223,9 +227,20 @@ const checks = `
   release(); await oldLibrary;
   assert.equal($('#cfg-graph').checked, false);
   assert.equal(calls.length, 2, 'rendering switches must not write configuration');
+  assert.equal($('#cfg-gsave').disabled, true, 'saved off graphs cannot be saved again in the console');
+  const toggle = $('#sel-toggle');
+  for (const error of [undefined, 'database is locked', 'cannot remove candidate request']) {
+    writeResult = {files_delete_queued: 3, graph_queue_error: error};
+    toggle.checked = false;
+    await toggle.change({target: toggle});
+    assert.equal(calls.at(-1).path, '/kbs/synthetic-e/unenroll');
+    assert.match(notices.at(-1), /进入失活队列/);
+    assert.equal(notices.at(-1).includes('重新开启前请检查队列状态'), Boolean(error));
+    assert.equal(toggle.checked, false);
+  }
 })()
 `;
-vm.runInNewContext(harness + definitions + '\n' + saveHandler + '\n' + checks, {assert})
+vm.runInNewContext(harness + definitions + '\n' + saveHandler + '\n' + toggleHandler + '\n' + checks, {assert})
   .catch(error => { console.error(error); process.exitCode = 1; });
 '''
     result = subprocess.run([node, "-e", script, str(source)], capture_output=True, text=True, timeout=10)

@@ -152,6 +152,9 @@ class LightGraph:
     def deactivate(self, source):
         return self.projection.deactivate(source.kb_id)
 
+    def active_version(self, source):
+        return self.projection.active_version(source.kb_id)
+
     def vector_collections(self):
         return self.vectors.names()
 
@@ -197,14 +200,14 @@ class LightGraph:
     def query(self, source, question, *, limit, hops, **options):
         from kb_search.channels import graph_channel
         try:
-            with self.reader(source, timeout=options.get('timeout')) as native:
+            with self.reader(source, options.get('graph_version'), timeout=options.get('timeout')) as native:
                 return graph_channel(self.settings,source,question,limit=limit,hops=hops,native=native,**options)
         except KeyError:
             return {'chunks': [], 'skipped': 'no active graph'}
 
     def _walk(self, method, source, options):
         from kb_search import graphwalk
-        with self.reader(source, timeout=options.get('timeout')) as native:
+        with self.reader(source, options.pop('read_version', None), timeout=options.get('timeout')) as native:
             return getattr(graphwalk,method)(self.settings,source,native=native,**options)
 
     def neighbors(self,source,**options): return self._walk('neighbors',source,options)

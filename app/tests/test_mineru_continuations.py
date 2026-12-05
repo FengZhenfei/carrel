@@ -87,7 +87,9 @@ def test_uncertain_or_independent_tables_are_retained(change):
         items[1]['table_caption'] = ['Another table']
     elif change == 'own_image':
         items[1]['img_path'] = 'independent.jpg'
-    assert len(recovered(p)) == len(items)
+    out = recovered(p)
+    assert len(out) == len(items)
+    assert not any('_pdf_merged_table_parts' in item for item in out)       # no part for the text-layer check
 
 
 def test_same_page_neighbor_and_unmatched_empty_table_survive():
@@ -114,6 +116,8 @@ def test_parser_carries_page_regions_and_attached_footnotes(tmp_path):
     assert [r['page'] for r in b.metadata['source_regions']] == [1, 2, 3, 2]
     assert b.metadata['page_end'] == 3
     assert '_merged_table_continuations' not in b.metadata['source_item']
+    assert [r['page'] for r in b.metadata['table_part_texts']] == [1, 2, 3]
+    assert '_pdf_merged_table_parts' not in b.metadata['source_item']
 
 
 def test_long_merged_table_still_splits_to_token_budget_without_losing_rows(tmp_path):
@@ -140,12 +144,14 @@ def test_region_coordinates_follow_long_page_tiles_without_mutating_shared_notes
     b = ParsedBlock(parser='p', parser_profile='p', doc_type='pdf', block_type='table', text='x',
         block_id='a', page_idx=1, bbox=[100, 100, 900, 400],
         metadata={'page_end': 2, 'source_regions': [{'page': 1, 'bbox': [100, 100, 900, 400]}, note],
-                  'table_note_sources': [note]})
+                  'table_note_sources': [note],
+                  'table_part_texts': [{'page': 1, 'bbox': [100, 100, 900, 400], 'text': 'x'}, {**note, 'text': 'y'}]})
     segments = [{'page': 1, 'tiled': True, 'width': 300, 'height': 1000, 'y0': 0, 'y1': 500},
                 {'page': 1, 'tiled': True, 'width': 300, 'height': 1000, 'y0': 500, 'y1': 1000}]
     restore_page_coordinates([b], segments)
     assert b.metadata['source_regions'][1]['bbox'] == [100, 550, 900, 700]
     assert b.metadata['table_note_sources'][0] == b.metadata['source_regions'][1]
+    assert b.metadata['table_part_texts'][1] == {**b.metadata['source_regions'][1], 'text': 'y'}
     assert note['page'] == 2 and note['bbox'] == [100, 100, 900, 400]
     assert b.metadata['page_end'] == 1
 
@@ -164,3 +170,53 @@ def test_native_evidence_not_in_parent_keeps_continuation(tmp_path, native_value
     doc.close()
     out = merge_table_placeholders(recover_pdf_items(p['content_list'], p), path)
     assert len(out) == expected
+    # Folded or not, the rows of the part are in the table: the part is recorded for the text-layer check.
+    assert [part['page'] for part in out[0]['_pdf_merged_table_parts']] == [1, 2]
+
+
+
+# ---------------------------------------------------------------- the parts, for the text-layer check
+def test_every_part_a_merge_was_proven_from_is_recorded_with_what_was_read_there():
+    # pdf_textlayer counts each part on its own page, against what the recogniser read in it.
+    parts = recovered(fixture())[0]['_pdf_merged_table_parts']
+    assert [(part['page'], part['text']) for part in parts] == [(1, 'Code Value A 12'), (2, 'B 34'),
+                                                                (3, 'Code Value C 56')]
+    assert all(part['bbox'] == [100, 100, 900, 400] for part in parts)
+
+
+def test_what_was_read_in_a_part_holds_its_own_caption_and_notes():
+    # A part that says the table goes on has a caption of its own, which the merge empties: no block holds it.
+    p = fixture(parts=[[['Code', 'Value'], ['A', '12']], [['B', '34']]])
+    p['middle_json']['pdf_info'][1]['preproc_blocks'][0]['blocks'] += [
+        {'type': kind, 'lines': [{'spans': [{'type': 'text', 'content': text}]}]}
+        for kind, text in (('table_caption', 'Table 3 (continued)'), ('table_footnote', 'Units: kPa'))]
+    assert [part['text'] for part in recovered(p)[0]['_pdf_merged_table_parts']] == [
+        'Code Value A 12', 'B 34 Table 3 (continued) Units: kPa']
+
+
+def test_a_part_two_tables_claim_is_not_recorded():
+    p = fixture(parts=[[['Code', 'Value'], ['A', '12']], [['B', '34']]])
+    items = p['content_list']
+    items.insert(1, {**deepcopy(items[0]), 'page_idx': 0, 'bbox': [100, 500, 900, 800]})
+    out = recovered(p)
+    assert not any('_pdf_merged_table_parts' in item for item in out)
+
+
+def test_a_part_whose_place_also_holds_an_entry_with_content_is_not_recorded():
+    # Besides the empty entry, an entry that reads the part once more stands at its place: a block of its own, counted
+    # on its page. Recorded, the part would be counted there a second time.
+    p = fixture(parts=[[['Code', 'Value'], ['A', '12']], [['B', '34']]])
+    p['content_list'].append({**deepcopy(p['content_list'][1]), 'img_path': 'images/x.jpg', 'table_body': html([['B', '34']])})
+    out = recovered(p)
+    assert not any('_pdf_merged_table_parts' in item for item in out)
+    assert [item['page_idx'] for item in out if item.get('table_body')] == [0, 1]              # that entry stays
+
+
+def test_a_part_is_recorded_though_another_table_stands_elsewhere_on_its_page():
+    # A table of its own lower on the page of the part: not at the part's place, it is no reading of the part.
+    p = fixture(parts=[[['Code', 'Value'], ['A', '12']], [['B', '34']]])
+    p['content_list'].append({**deepcopy(p['content_list'][1]), 'bbox': [100, 500, 900, 800], 'img_path': 'images/x.jpg',
+                              'table_body': html([['Other', '99']])})
+    out = recovered(p)
+    assert [part['page'] for part in out[0]['_pdf_merged_table_parts']] == [1, 2]
+    assert [item['page_idx'] for item in out if item.get('table_body')] == [0, 1]

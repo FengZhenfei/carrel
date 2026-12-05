@@ -53,7 +53,7 @@ from ..vector.qdrant import (
     graph_version_timestamp,
     parse_graph_collection_name,
 )
-from . import prompts, unit_cache
+from . import failures, prompts, unit_cache
 from .corrections import (
     apply_entity_corrections, apply_fact_corrections, apply_relation_corrections, corrections_path,
     load_corrections, mark_document_status, effective_sha, status_fingerprint,
@@ -125,6 +125,13 @@ class GraphBuildCalledOff(GraphBuildInterrupted):
     and goes on with the ones after it."""
 
 
+class GraphUnitsRejected(RuntimeError):
+    """The model provider refused some units' input outright (content inspection, input length). The same input to
+    the same model gets the same answer, so neither a phase retry nor the next round can help. Zero tolerance (user
+    decision 2026-11-26): the phase fails at once without spending its retries, the previous graph version stays
+    live, and the way out is another model for this knowledge base or a different input."""
+
+
 class GraphInputIncomplete(RuntimeError):
     """The frozen chunk ledger does not match the payloads fetched from the main store (missing points, text
     fingerprint mismatch, content version mismatch): this build does not start, the next round retries
@@ -133,12 +140,16 @@ class GraphInputIncomplete(RuntimeError):
 
 def kb_still_active(settings: Settings, kb_id: str) -> bool:
     """Re-check before publishing that the knowledge base is still enabled (final review F02). A missing registry
-    row (test stubs, extra sources) counts as enabled and is not blocked."""
+    row (test stubs, extra sources) counts as enabled and is not blocked. A read that fails (lock timeout, missing
+    table, unreadable database) shows neither and raises RegistryUnreadable: it used to count as enabled, and the
+    version went live (C6)."""
+    from .schema_flow import RegistryUnreadable
+
     try:
         with db.connect(settings.state_db) as con:
             row = con.execute("SELECT status FROM kb_sources WHERE kb_id = ?", (kb_id,)).fetchone()
-    except Exception:
-        return True
+    except Exception as exc:
+        raise RegistryUnreadable(kb_id, exc) from exc
     return row is None or str(row["status"]) == "active"
 
 
@@ -149,13 +160,14 @@ def graph_switched_off(settings: Settings, source: KBSource, *, paused_at_start:
     lock is taken, so a "Turn off knowledge graph" clicked before that finds no process and only saves the
     configuration; for KBs late in a timer check round, the configuration may have been read hours ago.
     A pause already set when the run started does not count (a manual build from the command line); a KB missing
-    from the registry (test stubs, extra sources) is not blocked."""
-    from .schema_flow import reload_source
+    from the registry (test stubs, extra sources) is not blocked. A registry that cannot be read raises
+    RegistryUnreadable rather than passing for "switched on" (C6)."""
+    from .schema_flow import registered_config, reload_source
 
-    try:
-        now = reload_source(settings, source)
-    except Exception:
+    config = registered_config(settings, source.kb_id)
+    if config is None:
         return None
+    now = reload_source(settings, source, config)
     if not now.graph_enabled:
         return "The knowledge graph has been turned off"
     if now.graph_paused and not paused_at_start:
@@ -216,23 +228,27 @@ class NoGraphCorpus(RuntimeError):
 
 GRAPH_LLM_STEPS = ("extract", "summarize")
 # The model slot owned by the "extract labels now / re-extract" step. Deliberately kept out of GRAPH_LLM_STEPS:
-# those two are hard prerequisites of a graph build, while tune is only needed when that button is clicked.
+# those two are hard prerequisites of a graph build, while tune is only needed where labels are extracted: the
+# console button, a build of a knowledge base without labels, and the re-extraction before a threshold rebuild.
+# No slot has a default any more (user decision 2026-11-26): an unset slot is "not selected", even when the
+# registry holds a single model. The default name of 2026-09-08 and the lone-model rule of 2026-09-12 sent a
+# knowledge base's documents to a model nobody had chosen for it.
 GRAPH_TUNE_STEP = "tune"
-# Default when a model slot is unset (user decision 2026-09-08): use this entry if the registry has it; if not but
-# the registry lists exactly one model, use that one (2026-09-12: the user keeps one model and should not have to
-# pick it per knowledge base); only with several models and no default name do we report "no model selected"
-DEFAULT_GRAPH_LLM = "DeepSeek V4 Flash"
 
 
-def default_graph_llm(con: Any) -> str | None:
-    """Which registry entry to use when a model slot is unset; None = no fallback available (shared by the console
-    and resolve_llm_specs)."""
-    if db.get_llm(con, DEFAULT_GRAPH_LLM) is not None:
-        return DEFAULT_GRAPH_LLM
-    rows = db.list_llms(con)
-    if len(rows) == 1:
-        return str(rows[0]["name"])
-    return None
+def build_llm_steps(settings: Settings, source: KBSource) -> tuple[str, ...]:
+    """The model slots a full build of this knowledge base needs now: extraction and summaries, plus the label
+    model when the build has to extract labels first (no label version to use, see schema_flow). The
+    re-extraction before a threshold rebuild is optional and handled by its caller."""
+    from .schema_flow import RegistryUnreadable, needs_label_extraction, registered_config
+
+    try:
+        config = registered_config(settings, source.kb_id)
+    except RegistryUnreadable:
+        config = None
+    if config is not None and needs_label_extraction(config):
+        return GRAPH_LLM_STEPS + (GRAPH_TUNE_STEP,)
+    return GRAPH_LLM_STEPS
 GRAPH_STEP_LABELS = {
     "extract": "Entity extraction model",
     "summarize": "Description summary model",
@@ -245,23 +261,29 @@ def resolve_llm_specs(settings: Settings, source: KBSource, steps: tuple[str, ..
     and the error must be phrased in plain words (the name of that console field), because this is the preflight
     check before a run starts."""
     from .. import discovery
+    from .schema_flow import RegistryUnreadable
 
     with db.connect(settings.state_db) as con:
+        # Read strictly: with no default model any more, a registry row that cannot be decoded must surface as the
+        # read failure it is (RegistryUnreadable, C6) and not as "no model selected"; an unregistered source
+        # (extra sources, test stubs) has no selection
         try:
-            kb_llm = dict(discovery.get_config(con, source.kb_id).get("graph_llm") or {})
-        except KeyError:
+            kb_llm = dict(discovery.get_config(con, source.kb_id, strict=True).get("graph_llm") or {})
+        except KeyError as exc:
+            if exc.args != (source.kb_id,):
+                raise RegistryUnreadable(source.kb_id, exc) from exc
             kb_llm = {}
+        except Exception as exc:
+            raise RegistryUnreadable(source.kb_id, exc) from exc
         specs: dict[str, LLMSpec] = {}
         for step in steps:
             label = GRAPH_STEP_LABELS.get(step, step)
             name = str(kb_llm.get(step) or "").strip()
             if not name:
-                name = default_graph_llm(con) or ""
-                if not name:
-                    raise RuntimeError(
-                        f"Knowledge base “{source.source_root}” has no “{label}” selected: "
-                        "pick one in the console's Knowledge graph section and click Save"
-                    )
+                raise RuntimeError(
+                    f"Knowledge base “{source.source_root}” has no “{label}” selected: "
+                    "pick one in the console's Knowledge graph section and click Save"
+                )
             row = db.get_llm(con, name)
             if row is None:
                 raise RuntimeError(f"“{label}” references model {name!r}, which is not in the registry")
@@ -274,8 +296,8 @@ def tune_llm_spec(settings: Settings, source: KBSource) -> LLMSpec:
 
 
 def deterministic_extractor(settings: Settings, source: KBSource, units: list[Any]):
-    """This KB's deterministic extractor (code / structured markdown / config, routed by file type); the original
-    files are read from the mirror directory."""
+    """This KB's deterministic extractor (code / config / other source files alone, structured markdown added to the
+    model's records; routed by file type); the original files are read from the mirror directory."""
     from .deterministic import DeterministicExtractor
 
     from ..discovery import directory_admitted
@@ -313,7 +335,11 @@ def extraction_fingerprint(base_fingerprint: str, *, deterministic_units: int,
 
 
 TABLE_PROFILES_FILE = "tables.json"
-PIPELINE_REVISION = "knowledge-foundation-v1"  # Resume guard only; does not invalidate LLM input caches.
+PIPELINE_REVISION = "knowledge-foundation-v3"  # Resume guard only; does not invalidate LLM input caches.
+# v2 (batch 3): merge and facts phases changed (correction records after resolution, A5, C17(c)): a build stopped
+# under the earlier code is not carried on with its merge or facts output
+# v3 (F19): structured markdown and web pages go to the model, XML schemas do not: an extraction phase finished
+# under the earlier routes lacks the model's rows for the former, so a stopped build re-enters extraction
 
 
 def table_extractor(units: list[Any], schema: ExtractionSchema, paths: "GraphPaths"):
@@ -430,7 +456,10 @@ def graph_cache_fingerprint(settings: Settings, source: KBSource) -> str:
             {"name": str(p.get("name") or ""), "description": str(p.get("description") or ""),
              "source_parents": sorted(str(x) for x in (p.get("source_parents") or ())),
              "target_parents": sorted(str(x) for x in (p.get("target_parents") or ())),
-             "multivalued": p.get("multivalued") is not False}
+             "multivalued": p.get("multivalued") is not False,
+             # a hard endpoint constraint decides which edges stay in the graph (only where it is set, so the
+             # fingerprints of labels without one are as before)
+             **({"hard": True} if p.get("hard") else {})}
             for p in sorted(schema.predicates, key=lambda p: str(p.get("name") or ""))
         ],
         "parent_types": dict(schema.parent_types or {}),
@@ -460,27 +489,48 @@ def _env_flag(name: str) -> bool:
     return str(os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def facts_phase_gate(failed: list[tuple[Any, BaseException]], *, partial_ok: bool) -> None:
-    """Completion condition of the facts phase: it does not count as complete while any unit failed (malformed
-    JSON, failed call). Malformed output used to be taken as a "successful empty result", the phase completed
-    anyway and nobody knew facts were missing (Codex review F03). Raising lets run_phase retry (successful units
-    are cached, only the failed ones are called again); if retries still fail, the operator sets
-    KB_GRAPH_FACTS_PARTIAL_OK=1 to explicitly accept a partial release, with the failed units still listed in
-    stats.
-    Units the provider rejected for their content (LLMInputRejected: content inspection, length) do not count
-    as failed, the same rule as in the extraction phase: only a different input would change the outcome, so
-    they are a loss inherent to the corpus. Counted, a single table unit stopped by the provider's inspection
-    made every later append and rebuild of the base fail in the facts phase and the graph stopped updating
-    (2026-09-29 audit)."""
-    failed = [(u, err) for u, err in failed if not isinstance(err, LLMInputRejected)]
-    if not failed or partial_ok:
-        return
-    ids = ", ".join(str(getattr(u, "unit_id", u)) for u, _ in failed[:8])
-    kinds = "/".join(sorted({type(err).__name__ for _, err in failed}))
-    raise RuntimeError(
-        f"Structured facts failed for {len(failed)} units ({kinds}): {ids}{' …' if len(failed) > 8 else ''}; "
-        "if retries keep failing, set KB_GRAPH_FACTS_PARTIAL_OK=1 to accept a partial release explicitly"
-    )
+def _unit_list(units: list[Any]) -> str:
+    ids = [str(getattr(u, "unit_id", u)) for u in units]
+    return ", ".join(ids[:8]) + (" …" if len(ids) > 8 else "")
+
+
+def rejected_units_error(phase: str, rejected: list[tuple[Any, BaseException]], total: int) -> GraphUnitsRejected:
+    docs = sorted({str(getattr(u, "rel_path", "") or "") for u, _ in rejected} - {""})
+    return GraphUnitsRejected(
+        f"{phase}: the model provider rejected {len(rejected)}/{total} units (content inspection / input length): "
+        f"{_unit_list([u for u, _ in rejected])}; the build stops and the previous graph stays live. "
+        "Choose another model for this knowledge base, or change the documents concerned"
+        + (f" ({len(docs)} documents)" if docs else ""))
+
+
+def facts_phase_gate(failed: list[tuple[Any, BaseException]], *, incomplete: list[str] | tuple[str, ...] = ()) -> None:
+    """Completion condition of the facts phase, zero tolerance (user decision 2026-11-26): the phase is complete
+    only when every unit has a complete result. Three ways to fall short:
+    - the provider rejected a unit's input (LLMInputRejected): GraphUnitsRejected, which the phase does not retry
+      (the same input gets the same answer); these used to be waved through as "a loss inherent to the corpus";
+    - a unit failed (malformed JSON, failed call): RuntimeError, so run_phase retries (successful units are cached,
+      only the failed ones are called again). Malformed output used to be taken as a "successful empty result"
+      (Codex review F03);
+    - a unit is known to be incomplete: still cut off after the doubled budget and the split into halves
+      (stats partial). Its cached row does not count as done (unit_cache.valid_ids), so a retry really asks again;
+      if it stays incomplete the unit is too large for the model's output budget.
+    KB_GRAPH_FACTS_PARTIAL_OK no longer accepts a partial release: a deployment that still sets it gets the same
+    refusal, and the previous graph keeps serving search. A unit with no facts in it is a complete result."""
+    rejected = [(u, err) for u, err in failed if isinstance(err, LLMInputRejected)]
+    if rejected:
+        raise rejected_units_error("Structured facts", rejected, len(failed) + len(incomplete))
+    if failed:
+        kinds = "/".join(sorted({type(err).__name__ for _, err in failed}))
+        raise RuntimeError(
+            f"Structured facts failed for {len(failed)} units ({kinds}): {_unit_list([u for u, _ in failed])}; "
+            "successful units are stored and a rerun only redoes the failed ones"
+        )
+    if incomplete:
+        raise RuntimeError(
+            f"Structured facts are incomplete for {len(incomplete)} units (still cut off after the doubled budget and "
+            f"the split into halves): {_unit_list(list(incomplete))}; a rerun asks them again. If they stay incomplete, "
+            "make the graph units smaller"
+        )
 
 
 class _StoppableEmbedder:
@@ -602,7 +652,8 @@ def prepare_graph_input(settings: Settings, source: KBSource, *, paths: GraphPat
         raise NoGraphCorpus("The active chunks have no text, nothing to extract from")
     # Document axis value (date / version): taken per the profile's axis, auto prefers a date when present;
     # written into the unit (not into unit_id)
-    axes = axis_for_units(units, kind=profile["axis"])
+    # the first page without the code examples the parse marked (axis_for_units)
+    axes = axis_for_units(units, kind=profile["axis"], chunks=payloads)
     for u in units:
         u.axis = str((axes.get(u.doc_id) or {}).get("value") or "")
         u.doc_date = str((axes.get(u.doc_id) or {}).get("date") or "")
@@ -649,9 +700,8 @@ GRAPH_PHASE_LABELS = dict(GRAPH_PHASES)
 
 # Retries for network phases (Qdrant write-back, Neo4j import): exponential backoff, first delay 5s.
 _PHASE_RETRY_DEFAULTS = {"retries": 3, "backoff": 5.0}
-# Unit failure ratio tolerated by the extraction phase (units still failing after retries / all units); beyond it
-# the phase fails as a whole. Successful units are in graph_extractions, the next run only redoes the failed ones.
-_MAX_FAILED_UNIT_RATIO = 0.05
+# The extraction phase tolerates no failed unit (user decision 2026-11-26: zero tolerance; it used to accept 5%).
+# Successful units are in graph_extractions, a retry of the phase or the next run only redoes the failed ones.
 
 
 def _phase_retry_config() -> dict[str, float]:
@@ -695,7 +745,7 @@ def _run_phase(settings: Settings, *, build_id: str, phase: str, label: str, fn,
                 # a resume runs it again
                 raise GraphBuildInterrupted("Graph build interrupted by a stop signal")
             break
-        except (GraphBuildInterrupted, LLMInterrupted, LLMCircuitOpen):
+        except (GraphBuildInterrupted, LLMInterrupted, LLMCircuitOpen, GraphUnitsRejected):
             raise
         except Exception as exc:
             if interrupted is not None and interrupted.is_set():
@@ -778,6 +828,8 @@ def build_graph(
     doc_ids: Iterable[str] | None = None,
     import_neo4j: bool | None = None,
     incremental: bool = False,
+    schema_refresh: dict[str, Any] | None = None,
+    candidate: bool = False,
 ) -> dict[str, Any]:
     """doc_ids: build the graph from these documents only (trial build). A trial build usually pairs with
     activate_aliases=False, run_gc=False, import_neo4j=True: the version goes into Neo4j but aliases are not
@@ -785,8 +837,28 @@ def build_graph(
     When import_neo4j is not given it follows activate_aliases (builds that do not switch aliases have never
     imported into Neo4j either).
     incremental: incremental append, with the current version as baseline, resolution replay and vector reuse
-    (see the module docstring); refused when the config fingerprint changed."""
+    (see the module docstring); refused when the config fingerprint changed.
+    schema_refresh: what the label re-extraction before a threshold rebuild did (the new version, or the step it
+    failed at and its error), kept in the build record next to the version this build used (B1).
+    candidate: a whole-corpus version people check before it is published (graph.candidates): not published, its
+    projection imported so search can read it by version, its own correction records applied, and its comparison
+    report kept."""
+    if candidate:
+        if incremental or doc_ids is not None:
+            raise ValueError("a candidate is a full build of the whole corpus")
+        activate_aliases, import_neo4j, run_gc = False, True, False
+    named_version = bool(graph_version)            # a fresh name is made below when none is given
     if not source.graph_enabled:
+        if candidate and not dry_run:
+            # a candidate that cannot be built goes before any build record, as in the failure path below: kept, its
+            # request held its record ids with no candidate to see (2026-12-02 review of batch 12)
+            from .candidates import withdraw_request
+            withdraw_request(settings, source, graph_version)
+        if getattr(settings, "state_db", None):
+            # a source assembled from a registry row that cannot be decoded reads as "graph off": say what it is
+            from .schema_flow import registered_config
+
+            registered_config(settings, source.kb_id)
         raise ValueError(f"source {source_key!r} has graph_enabled=false")
     from .units import read_units
 
@@ -795,7 +867,13 @@ def build_graph(
     # see that a build is in progress
     lock = GraphBuildLock(settings) if not dry_run else None
     if lock is not None:
-        lock.acquire()
+        try:
+            lock.acquire()
+        except BaseException:
+            if candidate:
+                from .candidates import withdraw_request
+                withdraw_request(settings, source, graph_version)
+            raise
     schema_auto: dict[str, Any] | None = None
     paused_at_start = bool(source.graph_paused)
 
@@ -808,7 +886,7 @@ def build_graph(
     # resumes only "whole corpus, publish" ones (sample builds and builds that do not switch aliases are not resumed,
     # see db.interrupted_full_build). On an error the result is written into the manifest as it is, so it carries the
     # intent from the very start
-    intent = {"publish": bool(activate_aliases), "full_corpus": doc_ids is None}
+    intent = {"publish": bool(activate_aliases), "full_corpus": doc_ids is None, **({"candidate": True} if candidate else {})}
     result: dict[str, Any] = {"intent": intent}
     input_manifest: dict[str, Any] | None = None
     build_chunks: list[dict[str, str]] = []
@@ -831,6 +909,10 @@ def build_graph(
 
     try:
         store = get_storage(settings)
+        recovered_publish = None
+        if not dry_run:
+            from .candidates import recover_publish
+            recovered_publish = recover_publish(settings, source, store)   # a candidate publish that stopped midway, first
         graph_types = list(GRAPH_VECTOR_TYPES)
         if not allow_existing_graph_version:
             existing = store.graph.vector_collections()
@@ -839,7 +921,9 @@ def build_graph(
             if collisions:
                 raise RuntimeError(f"Graph collection(s) already exist for graph_version={graph_version}: {', '.join(collisions)}")
 
-        # Preflight checks go first (before creating the record and workspace): models all set, Neo4j reachable.
+        # Preflight checks go first (before creating the record and workspace): models all set, Neo4j reachable. The
+        # label model is resolved where labels are extracted (ensure_schema_before_build); the console's gate and
+        # the timer's llm_ready ask for it up front when a build has to extract labels first (F22)
         specs = resolve_llm_specs(settings, source, GRAPH_LLM_STEPS)
         if settings.graph_neo4j_import_after_build and not dry_run:
             try:
@@ -854,6 +938,22 @@ def build_graph(
         corrections_snapshot = load_corrections(corrections_path(settings, source.kb_id))
         if corrections_snapshot.get("errors"):
             raise ValueError("Invalid corrections: " + "; ".join(corrections_snapshot["errors"][:10]))
+        official_corrections_sha = effective_sha(corrections_snapshot)
+        candidate_records: list[dict[str, Any]] = []
+        if candidate:
+            # the candidate's own records: in this build only, out of the corrections file until it is published
+            from .candidates import candidate_file, overlay_records, with_overlay
+
+            if named_version and not candidate_file(settings, source, graph_version).is_file():
+                # The console writes a request whenever it starts a candidate, so a named candidate without one lost
+                # it: with a candidate the version GC pruned, or a build that stopped before its record. Built anyway,
+                # it would silently carry none of its records (2026-12-02 joint review, round 7)
+                raise ValueError(
+                    f"candidate {graph_version} has no request (it goes with a candidate the version cleanup prunes, "
+                    "or a build that stopped before its record): start the candidate again from the console, or build "
+                    "one without records under a fresh name (graph build --candidate without --graph-version)")
+            candidate_records = overlay_records(settings, source, graph_version)
+            corrections_snapshot = with_overlay(corrections_snapshot, candidate_records)
         corrections_day = time.strftime("%Y-%m-%d")
         # 增量并入的基线:现行版本(最近一次建成、非试建)。配置指纹变了就不能沿用它的抽取与归并。
         base_row = None
@@ -906,11 +1006,20 @@ def build_graph(
         # Blank graph: with no schema version at all, first extract and activate one label version with default
         # parameters, then build (2026-09-08, the user asked for full automation)
         if not incremental and not dry_run and doc_ids is None:
-            from .schema_flow import ensure_schema_before_build
+            from .schema_flow import ensure_schema_before_build, registered_config, schema_missing
 
+            if candidate and schema_missing(registered_config(settings, source.kb_id) or {}):
+                # a candidate is checked before it counts: it adopts no labels into the library on its way
+                raise ValueError("a candidate needs a label version in effect")
             stage("Preparing labels")
             source, schema_auto = ensure_schema_before_build(settings, source, stop=stop_event)
             check_stop()
+            # B1: a full build reuses a label version only when it is complete (an uploaded one by its own rules)
+            from .schema_flow import LabelsIncomplete, active_version_problems, registered_config
+
+            problems = active_version_problems(registered_config(settings, source.kb_id) or {})
+            if problems:
+                raise LabelsIncomplete(problems)
             if schema_auto is not None:
                 switched_off = graph_switched_off(settings, source, paused_at_start=paused_at_start)
                 if switched_off:
@@ -932,18 +1041,27 @@ def build_graph(
         from .schema_flow import active_schema_entry_for
 
         schema_entry = active_schema_entry_for(settings, source.kb_id) if not dry_run else None
+        candidate_meta = None
+        if candidate and not dry_run:
+            from .candidates import baseline as candidate_baseline
+
+            candidate_meta = candidate_baseline(settings, source, source_key=source_key, schema=schema,
+                                                schema_entry=schema_entry, official_sha=official_corrections_sha,
+                                                records=candidate_records)
         result = {
             "dry_run": dry_run, "mode": "entity_graph", "source": source_key, "kb_id": source.kb_id,
             "pipeline_revision": PIPELINE_REVISION,
             "schema_version_id": str(schema_entry.get("id")) if schema_entry else None,
             "schema_auto": ({"version_id": schema_auto.get("version_id"), "origin": schema_auto.get("origin")}
                             if schema_auto else None),
+            "schema_refresh": schema_refresh,
             # 更正文件(覆盖层)的指纹:只改了更正、语料没变时,增量并入据此判断要重新合并(evaluate_append)
             "corrections_sha": effective_sha(corrections_snapshot),
             "schema_snapshot": dict(schema_entry or {}),
             "source_collection": source.collection, "graph_version": graph_version,
             "graph_build_id": build_id, "resumed_phases": sorted(phases_done),
             "build_kind": "append" if incremental else "full", "intent": intent,
+            **({"candidate": candidate_meta} if candidate_meta else {}),
             "base_version": str(base_row["graph_version"]) if base_row is not None else None,
             "paths": {"work_dir": str(paths.work_dir), "output_dir": str(paths.output_dir), "cache_file": str(paths.cache_file)},
             "models": {step: spec.name for step, spec in specs.items()},
@@ -957,6 +1075,7 @@ def build_graph(
                 "unit_chunks": int(source.graph_unit_chunks), "max_gleanings": int(source.graph_max_gleanings),
             },
             "steps": ["preflight"],
+            **({"recovered_publish": recovered_publish} if recovered_publish else {}),
         }
 
         if not dry_run:
@@ -972,6 +1091,19 @@ def build_graph(
             return _run_phase(settings, build_id=build_id, phase=phase, label=label, fn=fn,
                               done=phases_done, stage=stage, retries=retries, backoff=retry_cfg["backoff"],
                               interrupted=interrupted)
+
+        def keep_stats_of_failing_phase(key: str, stats: dict[str, Any]) -> None:
+            """A phase about to raise keeps its stats in the build record first (A3): _run_phase saves nothing for a
+            phase that raises, and the failure counts went with it. Recording only: the failure itself is unchanged,
+            and a retry that succeeds replaces these stats."""
+            result[key] = {**stats, "aborted": True}
+            if dry_run or build_id == "dry-run":
+                return
+            try:
+                with db.connect(settings.state_db) as con:
+                    db.update_graph_build_manifest(con, build_id, result)
+            except Exception as exc:
+                print(f"[graph] could not keep the {key} stats of the failing phase: {exc!r}", flush=True)
 
         # ── 1. Prepare corpus ──
         def prepare():
@@ -1073,20 +1205,32 @@ def build_graph(
                 cached = len(units) - len(todo) - det_done
                 stage(f"Entity extraction {cached}/{len(units)} units (cached {cached})")
 
+                traces: dict[str, dict[str, Any]] = {}
+
                 def work(unit):
-                    res = extractor.extract(unit)
-                    with db.connect(settings.state_db) as con:
-                        db.save_graph_extraction(
-                            con, kb_id=source.kb_id, unit_id=unit.unit_id, fingerprint=fingerprints[unit.unit_id],
-                            entities=res.entities, relations=res.relations, model=specs["extract"].model_id,
-                            calls=res.calls, stats=res.stats,
-                        )
+                    # A3: note where the unit is, so a failure can be told apart afterwards (recording only)
+                    with failures.tracing(traces.setdefault(unit.unit_id, {})):
+                        res = extractor.extract(unit)
+                        failures.result(entities=len(res.entities), relations=len(res.relations))
+                        failures.step("save")
+                        with db.connect(settings.state_db) as con:
+                            db.save_graph_extraction(
+                                con, kb_id=source.kb_id, unit_id=unit.unit_id, fingerprint=fingerprints[unit.unit_id],
+                                entities=res.entities, relations=res.relations, model=specs["extract"].model_id,
+                                calls=res.calls, stats=res.stats,
+                            )
                     return res
 
                 def on_progress(done: int, total: int) -> None:
                     progress(f"Entity extraction {cached + done}/{len(units)} units (cached {cached})", force=done == total)
 
-                outcomes = client.run_parallel(todo, work, progress=on_progress)
+                try:
+                    outcomes = client.run_parallel(todo, work, progress=on_progress)
+                except LLMCircuitOpen:
+                    # the circuit breaker stops the phase at once, before any stats exist: keep what is known (A3)
+                    cut = failures.cut_short(todo, traces, breaker=(LLMCircuitOpen, LLMInterrupted), rejected=LLMInputRejected)
+                    keep_stats_of_failing_phase("extract", {"units": len(units), "cached": cached, "abort": "circuit_open", **cut})
+                    raise
                 failed = [(unit, err) for unit, _, err in outcomes if err is not None]
                 # Units the provider rejected for content inspection / length: only a different input would change
                 # that, so it is an inherent loss of this corpus, not "extraction is broken"
@@ -1116,6 +1260,9 @@ def build_graph(
                     "deterministic_units": len(det_units), "deterministic_routes": dict(det.route_counts),
                     "table_units": len(table_units), "tables": dict(tables.stats),
                     "failed_units": len(failed), "rejected_units": len(rejected), "truncated_units": truncated_units,
+                    # where the failed units stopped (first call / a later call of the unit / saving or
+                    # post-processing) and what the later failures had already produced (A3)
+                    "failures": failures.summarize(failed, traces, rejected=LLMInputRejected),
                     # How many new calls this round got truncated vs how many units in the current cache asset ever
                     # were (the former is 0 when everything hits the cache)
                     "truncated_cached": asset_flags.get("truncated", 0),
@@ -1123,26 +1270,51 @@ def build_graph(
                     "fingerprint": fingerprint, "unit_fingerprints": fingerprints, "llm": dict(client.stats),
                     "new_entities": sum(len(r.entities) for r in extracted),
                     "new_relations": sum(len(r.relations) for r in extracted),
+                    # B7: the names the gate refused and the prompt-example leaks dropped while parsing count here too;
+                    # they used to stay in each unit's own stats (the merge phase only sees what is left of them)
                     "parse": {
                         k: sum(int(r.stats.get(k, 0)) for r in extracted)
-                        for k in ("records", "malformed", "unknown_types", "unknown_predicates", "gleanings", "truncated")
+                        for k in ("records", "malformed", "malformed_metadata", "bad_names", "ungrounded", "unknown_types",
+                                  "unknown_predicates", "gleanings", "truncated")
                     },
                 }
-                if broken and len(broken) / max(1, len(units)) > _MAX_FAILED_UNIT_RATIO:
+                # Zero tolerance (user decision 2026-11-26): a rejected, failed or known-incomplete unit stops the
+                # phase, and the previous graph version keeps serving search
+                incomplete = sorted(uid for uid, r in assets.items() if int((r.get("stats") or {}).get("truncated") or 0))
+                stats["incomplete_unit_ids"] = incomplete[:50]
+                if rejected:
+                    keep_stats_of_failing_phase("extract", stats)
+                    raise rejected_units_error("Entity extraction", rejected, len(units))
+                if broken:
+                    keep_stats_of_failing_phase("extract", stats)
                     raise RuntimeError(
-                        f"Entity extraction failed for {len(broken)}/{len(units)} units (over {_MAX_FAILED_UNIT_RATIO:.0%}); "
+                        f"Entity extraction failed for {len(broken)}/{len(units)} units; "
                         f"successful units are stored and a rerun only redoes the failed ones. Last error: {broken[-1][1]!r}"
+                    )
+                if incomplete:
+                    # a cut-off row is not a cached result (unit_cache.valid_ids): the rerun really asks again
+                    keep_stats_of_failing_phase("extract", stats)
+                    raise RuntimeError(
+                        f"Entity extraction is incomplete for {len(incomplete)}/{len(units)} units (still cut off at "
+                        f"{extractor.max_tokens * 2} output tokens): {_unit_list(incomplete)}; a rerun asks them again. "
+                        "If they stay cut off, make the graph units smaller"
                     )
                 with db.connect(settings.state_db) as con:
                     total_entities = sum(len(r.get("entities") or []) for r in unit_cache.load(con, source.kb_id, fingerprints).values())
+                # the rules' records of structured markdown are added when the merge reads the rows (F19): they count,
+                # as they did when they were stored rows of their own
+                total_entities += sum(len(det.extract(u).entities) for u in units if det.adds(u))
                 stats["entities_total"] = total_entities
                 if total_entities == 0:
+                    keep_stats_of_failing_phase("extract", stats)
                     raise RuntimeError("Entity extraction returned nothing: no unit produced any entity; check the model and the type table")
                 return stats
             finally:
                 cache.close()
 
-        extract_stats = run_phase("extract", extract)
+        # a failed unit is not stored, so a retry of the phase only calls the failed ones again (zero tolerance has no
+        # 5% margin left for a sporadic failure, so the phase gets the same retries as the facts phase)
+        extract_stats = run_phase("extract", extract, retries=max(2, int(retry_cfg["retries"])))
         if extract_stats is None:
             # Resume skipped extraction: recompute the summary from the current cache asset (unit count, hits, failed,
             # truncated) instead of leaving a bare "skipped" that turns the status card's failed-extraction count
@@ -1161,12 +1333,12 @@ def build_graph(
             from .resolution import resolve as resolve_entities
             from .summarize import summarize_rows
 
-            from .deterministic import ALLOWED_ENDS as DET_ENDS, TYPES as DET_TYPES, UPPER as DET_UPPER
+            from .deterministic import TYPES as DET_TYPES, UPPER as DET_UPPER
 
             units = read_units(paths.units_file)
             units_by_id = {u.unit_id: u for u in units}
             det = deterministic_extractor(settings, source, units)
-            det_count = sum(1 for u in units if det.wants(u))
+            det_count = sum(1 for u in units if det.uses_rules(u))
             extractor = GraphExtractor(ChatClient(specs["extract"], cache=LLMCache(None)), schema,
                                        max_gleanings=source.graph_max_gleanings)
             fingerprint = extractor.fingerprint
@@ -1174,6 +1346,16 @@ def build_graph(
                                                    table_extractor(units, schema, paths))
             with db.connect(settings.state_db) as con:
                 rows = unit_cache.load(con, source.kb_id, fingerprints)
+            # F19: the model read the body of structured markdown; the rule records (document entity, references to
+            # files of the KB) are added here, so the stored rows stay the model's own output
+            rule_added = {"units": 0, "entities": 0, "relations": 0}
+            for u in units:
+                if det.adds(u) and u.unit_id in rows:
+                    rows[u.unit_id] = det.with_rule_records(u, rows[u.unit_id])
+                    added = rows[u.unit_id]["stats"]["rule_records"]
+                    rule_added["units"] += 1
+                    rule_added["entities"] += added["entities"]
+                    rule_added["relations"] += added["relations"]
             # 已缓存的抽取结果同样过名字闸门与接地过滤(2026-09-12):规则改了不必重抽,归并前就地清
             from .extract import entity_key, entity_name_ok, ground_records, prompt_example_names
 
@@ -1183,7 +1365,9 @@ def build_graph(
                 row = rows.get(u.unit_id)
                 if not row:
                     continue
-                ents = [x for x in (row.get("entities") or []) if x.get("exact") or entity_name_ok(str(x.get("name") or ""))]
+                # a document-type entity's name is its title (F7): long, or a question, it still passes
+                ents = [x for x in (row.get("entities") or []) if x.get("exact") or entity_name_ok(
+                    str(x.get("name") or ""), document="document" in schema.type_path(str(x.get("type") or "")))]
                 bad = {entity_key(str(x.get("name") or "")) for x in (row.get("entities") or [])} - {entity_key(str(x.get("name") or "")) for x in ents}
                 rels = [r for r in (row.get("relations") or [])
                         if entity_key(str(r.get("source") or "")) not in bad and entity_key(str(r.get("target") or "")) not in bad]
@@ -1194,29 +1378,44 @@ def build_graph(
                 row["entities"], row["relations"] = ents, rels
             # Unit kind = structural rules combined with the model's judgement (stats.unit_kind of the extraction);
             # goes into graph.json for Neo4j and recall
-            unit_kinds = {
-                u.unit_id: combine_unit_kind(u.kind, ((rows.get(u.unit_id) or {}).get("stats") or {}).get("unit_kind"))
-                for u in units
-            }
+            def _verdict(u):
+                stats_of = (rows.get(u.unit_id) or {}).get("stats") or {}
+                return combine_unit_kind(u.kind, stats_of.get("unit_kind"), weak=bool(getattr(u, "kind_weak", False)),
+                                         explicit=bool(stats_of.get("unit_kind_explicit")))
+
+            unit_kinds = {u.unit_id: _verdict(u) for u in units}
+            # the rule records added to structured markdown keep the kind a rule row had (no verdict of the model)
+            rule_kinds = {u.unit_id: combine_unit_kind(u.kind, "body", weak=bool(getattr(u, "kind_weak", False)))
+                          for u in units if det.adds(u)}
             # 上层本体:模式版本展开出来的父类表就是八个上层类之一(ontology.expand_model),规则抽取的类型
             # 只用于规则抽取出来的实体(exact_types),不覆盖模式里的同名类型
             upper_parents = {t: str(schema.parent_types.get(t) or "entity") for t in schema.entity_types}
             merge_types = tuple(schema.entity_types) + (DET_TYPES if det_count else ())
-            merge_ends = {**schema.allowed_ends(), **(DET_ENDS if det_count else {})}
+            # the label set's ends only: a rule edge is exempt by its origin (rule_edge), so the rule route's ends, which
+            # used to override the label set's, checked nothing but the model's edges, and only in libraries that had
+            # code, configuration or structured markdown (2026-12-02 joint review, item 7)
+            merge_ends = schema.allowed_ends()
             merged = merge_extractions(units, rows, entity_types=merge_types,
                                        upper_parents=dict(schema.parent_types or upper_parents),
                                        type_parents=dict(schema.type_parents or {}),
                                        type_scopes=dict(schema.type_scopes or {}),
                                        allowed_ends=merge_ends, unit_kinds=unit_kinds,
-                                       exact_types=dict(DET_UPPER) if det_count else None)
+                                       exact_types=dict(DET_UPPER) if det_count else None,
+                                       rule_unit_kinds=rule_kinds or None,
+                                       rule_units=[u.unit_id for u in units if det.wants(u)])
             entities, relations = merged["entities"], merged["relations"]
             # 正文或别的表里直接写编号的提及并到带这个编号的实体上(全库只有一个实体带这个编号才并)
             from .merge import link_external_ids
 
             entities, relations, link_stats = link_external_ids(entities, relations)
             merged["stats"].update(link_stats)
+            if rule_added["units"]:
+                merged["stats"]["rule_records_added"] = rule_added
             # 更正文件(覆盖层):删实体、指定类型、补别名、强制合并;禁止合并的对交给归并守住
             corr = corrections_snapshot
+            from .governance import apply_records, reset_state
+
+            reset_state(corr)            # a retried merge counts its own outcomes, not the failed attempt's
             entities, relations, corr_stats, forbidden = apply_entity_corrections(
                 entities, relations, corr, known_types=schema.entity_types,
                 upper_of=lambda t: schema.type_path(t)[-1], path_of=schema.type_path)
@@ -1246,23 +1445,60 @@ def build_graph(
                 prior = None
                 if incremental and base_graph is not None:
                     prior = {"map": base_graph.get("resolution_map") or {}, "judged": base_graph.get("resolution_judged") or [],
-                             "rejected": base_graph.get("resolution_rejected") or []}
+                             "rejected": base_graph.get("resolution_rejected") or [],
+                             "held_apart": base_graph.get("resolution_held_apart") or []}
                 entities, relations, res_stats = resolve_entities(
                     client, entities, relations,
                     progress=lambda d, t: progress(f"Entity resolution {d}/{t} batches", force=d == t),
                     embed=embedder.embed, prior=prior,
                     type_words=((input_manifest or {}).get("profile") or scenario_profile(source)).get("type_words") or (),
                     forbidden=forbidden)
-                relations, rejected_relations = apply_relation_corrections(relations, entities, corr)
+                # The corrections file's reject / types / aliases rules and the correction records act on the
+                # merged entities (C8(a)(b)); a corrected type is what the relations' endpoint check reads from then on
+                from .corrections import apply_entity_rules
+
+                entities, relations, rule_stats = apply_entity_rules(
+                    entities, relations, corr, known_types=schema.entity_types,
+                    upper_of=lambda t: schema.type_path(t)[-1], path_of=schema.type_path)
+                corr_counts = stats["merge"]["corrections"]
+                for k in ("rejected_entities", "retyped", "aliases_added"):
+                    corr_counts[k] = int(corr_counts.get(k) or 0) + rule_stats[k]
+                for k in ("unknown_names", "unknown_types", "ambiguous_names"):
+                    corr_counts[k] = sorted(set(corr_counts.get(k) or []) | set(rule_stats[k]))[:50]
+                entities, relations, _, _ = apply_records(
+                    entities, relations, [], corr, phase="entity", known_types=schema.entity_types,
+                    upper_of=lambda t: schema.type_path(t)[-1], path_of=schema.type_path)
+                from .merge import recheck_endpoint_types
+
+                stats["merge"]["corrections"]["endpoint_rechecked"] = recheck_endpoint_types(relations, entities, merge_ends)
+                relations, rejected_relations = apply_relation_corrections(relations, entities, corr,
+                                                                           allowed_ends=merge_ends, read_back=False)
                 stats["merge"]["corrections"]["rejected_relations"] = rejected_relations
+                from .merge import exclude_hard_violations
+
+                hard = schema.hard_predicates()
+                # checked against the label file's own ends: a code library's rule-route ends for a predicate of the
+                # same name must not stand in for them
+                relations, excluded_relations = exclude_hard_violations(relations, entities, schema.allowed_ends(), hard)
+                if hard:
+                    stats["merge"]["hard_excluded"] = len(excluded_relations)
+                from .governance import verify
+                verify(corr, "relation", relations=relations, excluded=excluded_relations)   # outcomes from the graph as kept
+                stats["merge"]["corrections"]["records"] = dict(corr.get("_outcomes") or {})
+                skipped = [r for r in corr.get("_skipped_rules") or [] if r["section"] == "relations.reject"]
+                if skipped:
+                    stats["merge"]["corrections"]["skipped_rules"] = skipped[:50]
                 resolution_map = res_stats.pop("_map", {})
                 resolution_judged = res_stats.pop("_judged", [])
                 resolution_log = res_stats.pop("_log", [])[:5000]
                 resolution_rejected = res_stats.pop("_rejected", [])[:1000]
+                resolution_held_apart = res_stats.pop("_held_apart", [])
                 stats["resolution"] = res_stats
                 stage("Description summaries")
                 from .current_view import filter_descriptions
                 filter_descriptions(entities + relations, corr, today=corrections_day)
+                for kept_aside in [*excluded_relations, *(corr.get("_rejected_entities") or [])]:
+                    kept_aside.pop("description_also", None)      # only the filter reads it
                 stats["summaries"] = {
                     "entities": summarize_rows(
                         client, entities, language=schema.language, name_of=lambda e: str(e.get("title") or ""),
@@ -1295,6 +1531,8 @@ def build_graph(
             from .corrections import document_status
             for doc, item in documents_axis.items():
                 item.update(document_status(str(item.get("rel_path") or ""), corr) or {})
+            from .governance import verify_documents
+            verify_documents(corr, documents_axis)          # the outcome of each document.status record
             graph = {
                 "kb_id": source.kb_id, "graph_version": graph_version, "built_at": int(time.time()),
                 "schema": result["schema"], "models": result["models"],
@@ -1307,6 +1545,10 @@ def build_graph(
                 "resolution_map": resolution_map, "resolution_judged": resolution_judged,
                 "resolution_log": resolution_log,     # each merged pair: origin (auto / lexical / embedding / replay) and basis, for audit
                 "resolution_rejected": resolution_rejected,     # model said yes but the polarity rule / recheck blocked it (reason: polarity / recheck)
+                # pairs judged the same that a separation holds apart: replayed by the next append (only when any)
+                **({"resolution_held_apart": resolution_held_apart} if resolution_held_apart else {}),
+                # edges outside a hard endpoint constraint: not in the graph, kept for review with the reason
+                **({"excluded_relations": excluded_relations} if excluded_relations else {}),
                 "stats": {**stats, "units": len(units), "entities": len(entities), "relations": len(relations),
                           "mentions": len(mentions)},
             }
@@ -1338,19 +1580,18 @@ def build_graph(
             det_ids = {u.unit_id for u in det_fact_units}
             # 按规则建图的表格单元:事实也按规则出(每行的属性列),不送模型
             tables = table_extractor(units, schema, paths)
-            table_fact_units = [u for u in units if u.unit_id not in det_ids and not det.wants(u) and tables.wants(u)]
+            table_fact_units = [u for u in units if u.unit_id not in det_ids and not det.uses_rules(u) and tables.wants(u)]
             # 走规则抽取的单元(代码、配置、结构化 markdown)一律不送模型抽事实:代码里的正则交替、`str | None`、
-            # 测试夹具和提示词示例里的表格会把竖线行占比推过阈值,夹具数据和示例被当成事实发布(2026-09-29 审查)
+            # 测试夹具和提示词示例里的表格会把竖线行占比推过阈值,夹具数据和示例被当成事实发布(2026-09-29 审查)。
+            # 结构化 markdown 的正文虽然送模型抽实体(F19),事实照旧只出规则那一份(frontmatter 字段):正文里多是
+            # 代码示例和参数样例
             table_ids = {u.unit_id for u in table_fact_units}
-            todo_units = [u for u in units if not det.wants(u) and u.unit_id not in table_ids and wants_facts(u, kinds.get(u.unit_id))]
-            # 按日期组织的资料(画像 axis = date):叙述段也抽状态事实(负责人、进度、截止日期、叙述里的数值);
-            # 别的库不抽,省下这一遍调用(方案第 7 条)
-            narrative_ids: set[str] = set()
-            if str((graph.get("profile") or {}).get("axis") or "") == "date":
-                narrative = [u for u in units if not det.wants(u) and u.unit_id not in table_ids
-                             and wants_narrative_facts(u, kinds.get(u.unit_id))]
-                narrative_ids = {u.unit_id for u in narrative}
-                todo_units = todo_units + narrative
+            todo_units = [u for u in units if not det.uses_rules(u) and u.unit_id not in table_ids and wants_facts(u, kinds.get(u.unit_id))]
+            # 叙述事实按单元内容判定。重新抽取标签会改变整个库的时间轴，不能用它排除叙述段。
+            narrative = [u for u in units if not det.uses_rules(u) and u.unit_id not in table_ids
+                         and wants_narrative_facts(u, kinds.get(u.unit_id))]
+            narrative_ids = {u.unit_id for u in narrative}
+            todo_units = todo_units + narrative
             doc_paths = {u.doc_id: u.rel_path for u in units}       # 文档路径可为主体身份提供上下文。
             # 候选主体按单元给:这一段里出现的人员与组织、实体排在整份文档的主要主体前面(长文档一份讲好几样东西)
             subjects = unit_subjects(todo_units, graph.get("entities") or [],
@@ -1390,36 +1631,47 @@ def build_graph(
                 cached = len(todo_units) - len(todo)
                 stage(f"Structured facts {cached}/{len(todo_units)} table units (cached {cached})")
 
+                traces: dict[str, dict[str, Any]] = {}
+
                 def work(unit):
-                    res = extractor.extract(unit, document=unit.rel_path, subjects=subjects.get(unit.unit_id, []),
-                                            axis=unit.axis, narrative=unit.unit_id in narrative_ids)
-                    with db.connect(settings.state_db) as con:
-                        db.save_graph_facts(con, kb_id=source.kb_id, unit_id=unit.unit_id, fingerprint=fingerprints[unit.unit_id],
-                                            facts=res.facts, model=specs["extract"].model_id, calls=res.calls, stats=res.stats)
+                    with failures.tracing(traces.setdefault(unit.unit_id, {})):      # A3, as in the entity phase
+                        res = extractor.extract(unit, document=unit.rel_path, subjects=subjects.get(unit.unit_id, []),
+                                                axis=unit.axis, narrative=unit.unit_id in narrative_ids)
+                        failures.result(facts=len(res.facts))
+                        failures.step("save")
+                        with db.connect(settings.state_db) as con:
+                            db.save_graph_facts(con, kb_id=source.kb_id, unit_id=unit.unit_id, fingerprint=fingerprints[unit.unit_id],
+                                                facts=res.facts, model=specs["extract"].model_id, calls=res.calls, stats=res.stats)
                     return res
 
-                outcomes = client.run_parallel(
-                    todo, work,
-                    progress=lambda d, t: progress(f"Structured facts {cached + d}/{len(todo_units)} table units (cached {cached})", force=d == t))
+                try:
+                    outcomes = client.run_parallel(
+                        todo, work,
+                        progress=lambda d, t: progress(f"Structured facts {cached + d}/{len(todo_units)} table units (cached {cached})", force=d == t))
+                except LLMCircuitOpen:
+                    cut = failures.cut_short(todo, traces, breaker=(LLMCircuitOpen, LLMInterrupted), rejected=LLMInputRejected)
+                    keep_stats_of_failing_phase("facts", {"units": len(todo_units), "cached": cached, "abort": "circuit_open", **cut})
+                    raise
                 failed = [(u, err) for u, _, err in outcomes if err is not None]
                 for unit, err in failed[:5]:
                     print(f"[graph] facts unit {unit.unit_id} ({unit.rel_path}) failed: {err!r}", flush=True)
                 rejected_units = [u.unit_id for u, err in failed if isinstance(err, LLMInputRejected)]
                 if rejected_units:
                     print(f"[graph] facts: {len(rejected_units)} units rejected by the provider (content inspection / length); "
-                          "they carry no facts and do not fail the phase", flush=True)
+                          "the phase fails without retrying them", flush=True)
                 malformed_units = [u.unit_id for u, err in failed if isinstance(err, LLMMalformedResponse)]
                 fact_units = det_fact_units + table_fact_units + todo_units
                 with db.connect(settings.state_db) as con:
                     rows = unit_cache.load(con, source.kb_id, fingerprints, facts=True)
                 all_facts: list[dict[str, Any]] = []
-                from .facts import apply_unit_quality, fact_id, retain_source_time, recover_observation_date
+                from .facts import apply_unit_quality, fact_id, refresh_numbers, retain_source_time, recover_observation_date
                 llm_fact_ids = {u.unit_id for u in todo_units}
                 requalified = {"ambiguous": 0, "evidence_conflicts": 0}
                 for u in fact_units:
                     unit_facts = list((rows.get(u.unit_id) or {}).get("facts") or [])
                     for f in unit_facts:
                         f["unit_id"] = u.unit_id
+                        refresh_numbers(f)            # numbers from the strings, as the current code reads them
                         retain_source_time(f, u)
                         recover_observation_date(f, u.text)
                         if u.unit_id in llm_fact_ids:
@@ -1438,6 +1690,10 @@ def build_graph(
                 all_facts = [f for f in all_facts if f.get("subject_key") not in rejected_keys]
                 from .tables import deduplicate_cells
                 all_facts, link_stats["overlapping_cells_merged"] = deduplicate_cells(all_facts)
+                # one fact per id (A5), after the cells of overlapping table units are coalesced with their evidence and
+                # every fact has its own sources: merged earlier, the second unit's evidence was lost
+                from .facts import merge_same_id
+                all_facts, link_stats["same_id_merged"] = merge_same_id(all_facts)
                 # Measurement facts re-homed (report corpora: measurements under lab sheets / indicators / diagnoses
                 # go to the examinee, marker words are split off into flag, period conditions go into the axis)
                 measure_stats = normalize_measurements(all_facts, graph.get("entities") or [], units_by_id=units_by_id,
@@ -1446,6 +1702,8 @@ def build_graph(
                 corr = corrections_snapshot
                 all_facts, rejected_facts = apply_fact_corrections(all_facts, corr)
                 rejected_facts += rejected_subject_facts
+                skipped_fact_rules = {json.dumps(r, sort_keys=True, ensure_ascii=False): r
+                                      for r in corr.get("_skipped_rules") or [] if r["section"] == "facts.reject"}
                 # 事实骨架(方案 5.A):属性概念键(规范化 + 向量近邻 + 判同)与跨文档对账(序列 / 冲突,只标注)
                 from .concepts import build_concepts
                 from .reconcile import reconcile_facts
@@ -1456,6 +1714,9 @@ def build_graph(
                 stage("Normalizing property concepts")
                 concepts, concept_stats = build_concepts(all_facts, embed=embedder.embed, client=judge)
                 reconciled = reconcile_facts(all_facts)
+                # conflicts a person checked and found not to be one (fact.not_conflict records)
+                from .governance import apply_conflict_records
+                reconciled["conflicts"], resolved_conflicts = apply_conflict_records(all_facts, reconciled["conflicts"], corr)
                 non_current = mark_document_status(all_facts, corr, rel_of_doc=doc_paths, today=time.strftime("%Y-%m-%d"))
                 # 写明的一段状态才会过期(主体是事件的、起止相同的不算),检索时止期只对它们算
                 from .currency import mark_fact_lapses
@@ -1464,12 +1725,19 @@ def build_graph(
                 graph["specs"] = all_facts
                 graph["concepts"] = concepts
                 graph["conflicts"] = reconciled["conflicts"]
+                if resolved_conflicts:
+                    graph["resolved_conflicts"] = resolved_conflicts
+                    reconciled["stats"]["resolved_by_corrections"] = len(resolved_conflicts)
+                else:
+                    graph.pop("resolved_conflicts", None)
                 stats = {
                     "concepts": concept_stats, "reconcile": reconciled["stats"], "measurements": measure_stats,
                     "units": len(todo_units), "deterministic_units": len(det_fact_units), "narrative_units": len(narrative_ids),
                     "table_units": len(table_fact_units), "rejected_by_corrections": rejected_facts, "non_current_facts": non_current,
+                    **({"skipped_correction_rules": list(skipped_fact_rules.values())[:50]} if skipped_fact_rules else {}),
                     "lapsing_facts": lapsing,
                     "cached": cached, "extracted": len(todo) - len(failed), "failed_units": len(failed),
+                    "failures": failures.summarize(failed, traces, rejected=LLMInputRejected),
                     "facts": len(all_facts), "fingerprint": fingerprint, "unit_fingerprints": fingerprints, "llm": dict(client.stats), **link_stats,
                     # 畸形响应不再落库,所以这里数的是这一轮没抽成的单元(下一轮续跑会重调)
                     "malformed_json": len(malformed_units), "malformed_units": malformed_units[:50],
@@ -1493,7 +1761,17 @@ def build_graph(
                 from .governance import save_state
                 save_state(graph, corrections_snapshot)
                 write_graph_file(paths.graph_file, graph)
-                facts_phase_gate(failed, partial_ok=_env_flag("KB_GRAPH_FACTS_PARTIAL_OK"))
+                if _env_flag("KB_GRAPH_FACTS_PARTIAL_OK"):
+                    # the old switch for a partial release: still set in some deployments, it no longer accepts one
+                    stats["partial_ok_ignored"] = True
+                    print("[graph] KB_GRAPH_FACTS_PARTIAL_OK is set but no longer accepts a partial release "
+                          "(zero tolerance): failed or incomplete units still stop the build", flush=True)
+                incomplete = [u.unit_id for u in fact_units if int((rows.get(u.unit_id) or {}).get("stats", {}).get("partial") or 0)]
+                try:
+                    facts_phase_gate(failed, incomplete=incomplete)
+                except RuntimeError:
+                    keep_stats_of_failing_phase("facts", stats)
+                    raise
                 return stats
             finally:
                 cache.close()
@@ -1507,6 +1785,8 @@ def build_graph(
         if not dry_run:
             restore_state(json.loads(paths.graph_file.read_text(encoding="utf-8")), corrections_snapshot)
         result["correction_records"] = dict(corrections_snapshot.get("_outcomes") or {})
+        # what each record named and what the finished graph shows for it (read back by the corrections API)
+        result["correction_effects"] = dict(corrections_snapshot.get("_effects") or {})
         result["steps"].append("facts")
 
         # ── 3c. View pages: subject / timeline / source / index (plan 5.C); deterministic projection + subject narration ──
@@ -1625,11 +1905,20 @@ def build_graph(
                     or live_status != result["document_status_sha"]
                     or (result.get("temporal_refresh_on") and result["temporal_refresh_on"] <= time.strftime("%Y-%m-%d"))):
                 raise GraphBuildInterrupted("Corrections or effective document status changed during build; resume to refresh derived phases")
-            if not dry_run and not kb_still_active(settings, source.kb_id):
-                # The KB was turned off during the build (final review F02): this version is not published, the
-                # record says cancelled; cache and artifacts stay so a resume can follow once it is re-enabled
-                raise GraphBuildCalledOff("The knowledge base was turned off during the build; this version is not published")
-            switched_off = graph_switched_off(settings, source, paused_at_start=paused_at_start)
+            from .schema_flow import RegistryUnreadable
+
+            try:
+                if not dry_run and not kb_still_active(settings, source.kb_id):
+                    # The KB was turned off during the build (final review F02): this version is not published, the
+                    # record says cancelled; cache and artifacts stay so a resume can follow once it is re-enabled
+                    raise GraphBuildCalledOff("The knowledge base was turned off during the build; this version is not published")
+                switched_off = graph_switched_off(settings, source, paused_at_start=paused_at_start)
+            except RegistryUnreadable as exc:
+                # Neither "still on" nor "turned off" could be read (C6): the version is held back and the record
+                # ends failed -- not cancelled, and nothing claims a pause; the finished phases stay, so a resume
+                # publishes it once the state database reads again
+                raise RegistryUnreadable(exc.kb_id, exc.cause, outcome="this version is not published; resume the "
+                                         "build once the state database can be read") from exc.cause
             if switched_off:
                 # the same for a graph turned off or paused: normally the process has already been stopped, and
                 # getting here means it was not found at the time
@@ -1670,8 +1959,9 @@ def build_graph(
             )
         with db.connect(settings.state_db) as con:
             # Record endpoint usage as diagnostics for the next schema extraction;
-            # observed frequency never overrides predicate endpoint constraints.
-            if not dry_run and doc_ids is None and schema_entry is not None:
+            # observed frequency never overrides predicate endpoint constraints. Only a published version speaks for
+            # the library: a version built not to be published (a candidate, a trial) leaves the account as it was
+            if not dry_run and doc_ids is None and schema_entry is not None and should_activate:
                 from .schema_flow import record_schema_observation
 
                 observed = ((merge_stats or {}).get("merge") or {}).get("endpoint_observed")
@@ -1688,11 +1978,14 @@ def build_graph(
                     }
                     print(f"[graph] schema account: version={schema_entry.get('id')} written={written} "
                           f"suggested_pairs={len(observed.get('suggested') or [])}", flush=True)
-        if should_activate:
-            print(f"[graph] build published kb={source.kb_id}({source.source_root}) version={graph_version}", flush=True)
+        if should_activate or candidate:
+            if should_activate:
+                print(f"[graph] build published kb={source.kb_id}({source.source_root}) version={graph_version}", flush=True)
             try:
                 from .comparison import save_report
-                save_report(settings.graph_work_dir / "reports" / paths.source_short, result["comparison"])
+                # a candidate's report is kept too: it is what people check before publishing
+                save_report(settings.graph_work_dir / "reports" / paths.source_short,
+                            {**result["comparison"], **({"candidate": True} if candidate else {})})
             except OSError as exc:
                 result["comparison_write_error"] = str(exc)
 
@@ -1710,8 +2003,10 @@ def build_graph(
                     result["graph_gc_errors"] = gc["errors"]
                     result["graph_gc_error"] = "; ".join(f"{k}: {v}" for k, v in gc["errors"].items())
             # The extraction and facts caches are content-addressed, so rows left by deleted documents or changed
-            # text will never hit again; clean them up after a full-corpus build
-            if not dry_run and doc_ids is None and paths.units_file.exists():
+            # text will never hit again; clean them up after a full-corpus build that went live. A build that is not
+            # published leaves both caches as the live version needs them (C16(a): it pruned what the live version
+            # still used, and discarding the candidate then meant extracting those units again)
+            if not dry_run and doc_ids is None and should_activate and paths.units_file.exists():
                 pruned = prune_unit_caches(settings, source, paths.units_file)
                 result.update(pruned)
                 if any(pruned.values()):
@@ -1719,8 +2014,10 @@ def build_graph(
                           f"fact_rows={pruned['facts_cache_pruned']} kb={source.kb_id}", flush=True)
             # The response cache is managed per version: after a full build that skipped no phase (a phase skipped
             # by a resume never tags entries; phases_done holds every phase once the run ends, so use resumed_phases
-            # as recorded at the start), delete the responses this version did not use; incremental appends never prune
-            if not dry_run and doc_ids is None and not incremental and not result.get("resumed_phases"):
+            # as recorded at the start), delete the responses this version did not use; incremental appends never
+            # prune, nor does a build that is not published (the live version's responses stay)
+            if (not dry_run and doc_ids is None and not incremental and should_activate
+                    and not result.get("resumed_phases")):
                 llm_cache = LLMCache(paths.cache_file)
                 try:
                     result["llm_cache_pruned"] = llm_cache.prune_unused(build_id)
@@ -1763,6 +2060,12 @@ def build_graph(
             # afterwards -- a person's stop and a shutdown write the same, and a checkpoint re-raising a swallowed
             # signal does not even carry the signal number
             result["stopped_by"] = {"signals": sorted(set(received_signals)), **_shutdown_probe()}
+        if candidate and not dry_run and build_id == "dry-run":
+            from .candidates import withdraw_request
+            try:
+                withdraw_request(settings, source, graph_version)
+            except Exception as withdraw_exc:
+                exc.add_note(f"the candidate request could not be withdrawn: {withdraw_exc!r}")
         if not dry_run and build_id != "dry-run":
             with db.connect(settings.state_db) as con:
                 record_build_outcome(
@@ -1973,8 +2276,29 @@ def gc_graph_versions(settings: Settings, source: KBSource, *, q: Any = None, st
     def prune_records() -> int:
         if dry_run or errors:
             return 0
+        from .candidates import candidate_file, unpublished_candidate
+        query = "SELECT graph_version, manifest_json FROM graph_builds WHERE kb_id = ?"
         with db.connect(settings.state_db) as con:
-            return db.prune_graph_builds(con, source.kb_id, keep_versions=kept)
+            before = {str(r["graph_version"] or ""): r for r in con.execute(query, (source.kb_id,)).fetchall()}
+            pruned = db.prune_graph_builds(con, source.kb_id, keep_versions=kept)
+            left = {str(r["graph_version"] or "") for r in con.execute(query, (source.kb_id,)).fetchall()}
+        # Committed. An unpublished candidate whose record went takes its request along: kept, its record ids stayed
+        # taken with no candidate to see (2026-12-02 joint review, round 6). Only the versions pruned here: a request
+        # with no record yet belongs to a candidate build about to start, which reads it. A published candidate's
+        # records are in the corrections file; its request stays and keeps their ids reserved
+        removed = []
+        for version, row in before.items():
+            if version and version not in left and unpublished_candidate(row):
+                try:
+                    path = candidate_file(settings, source, version)
+                except ValueError:
+                    continue
+                if path.exists():
+                    path.unlink()
+                    removed.append(version)
+        if removed:
+            result["candidate_requests_removed"] = removed
+        return pruned
 
     gc_step("build_records_pruned", prune_records, step=False)
     return {"result": result, "steps": steps, "errors": errors}
@@ -2087,11 +2411,13 @@ def document_delta(base_docs: dict[str, set[tuple[str, ...]]], chunks: list[dict
     }
 
 
-def llm_ready(settings: Settings, source: KBSource) -> str | None:
-    """Whether the build's model slots are all set; if not, returns a plain-language reason (the timer check skips
-    quietly on it instead of erroring every round)."""
+def llm_ready(settings: Settings, source: KBSource, steps: tuple[str, ...] | None = None) -> str | None:
+    """Whether the model slots a build needs are all set (steps; by default those of a full build now, see
+    build_llm_steps); if not, returns a plain-language reason (the timer check skips quietly on it instead of
+    erroring every round). The delete-and-rebuild order relies on it: with only the label model chosen, the timer
+    leaves the knowledge base alone while its labels are extracted by hand."""
     try:
-        resolve_llm_specs(settings, source, GRAPH_LLM_STEPS)
+        resolve_llm_specs(settings, source, steps if steps is not None else build_llm_steps(settings, source))
     except RuntimeError as exc:
         return str(exc)
     return None
@@ -2273,8 +2599,22 @@ def evaluate_rebuild(settings: Settings, *, source_key: str, source: KBSource) -
 def adopt_current_graph(settings: Settings, *, source_key: str, source: KBSource, graph_version: str | None = None) -> dict[str, Any]:
     if not source.graph_enabled:
         raise ValueError(f"source {source_key!r} has graph_enabled=false")
+    # under the build lock, after an interrupted candidate publish is settled: adopting what the aliases name in the
+    # middle of one recorded an unpublished candidate as the live version (2026-12-02 joint review)
+    guard = GraphBuildLock(settings)
+    guard.acquire()
+    try:
+        store = get_storage(settings)
+        from .candidates import recover_publish
+        recover_publish(settings, source, store)
+        return _adopt_current_graph(settings, source_key=source_key, source=source, graph_version=graph_version,
+                                    store=store)
+    finally:
+        guard.release()
 
-    store = get_storage(settings)
+
+def _adopt_current_graph(settings: Settings, *, source_key: str, source: KBSource, graph_version: str | None,
+                         store: Any) -> dict[str, Any]:
     aliases = store.graph.vector_aliases()
     inferred_versions: dict[str, str] = {}
     targets: dict[str, str | None] = {}
@@ -2352,10 +2692,21 @@ def rollback_graph_version(settings: Settings, *, source_key: str, source: KBSou
     graph_version = str(graph_version or "").strip()
     if not graph_version:
         raise ValueError("graph_version is required")
+    from .candidates import publish_candidate, unpublished_candidate
+    with db.connect(settings.state_db) as con:
+        target_row = db.graph_build_by_version(con, source.collection, graph_version)
+    if unpublished_candidate(target_row):
+        # A candidate never published goes live only as a publish: the checks of what it was built against, its
+        # records added to the corrections file, the switch, the record. Rolled back to, it went live with records the
+        # corrections file did not hold (2026-12-02 joint review, item 1)
+        return {**publish_candidate(settings, source_key=source_key, source=source, graph_version=graph_version,
+                                    q=q, storage=storage), "via": "candidate_publish"}
     guard = GraphBuildLock(settings)          # same lock as a build: never switch versions under a running build
     guard.acquire()
     try:
         store = storage if storage is not None else get_storage(settings, vector_client=q)
+        from .candidates import recover_publish
+        recovered = recover_publish(settings, source, store)       # a candidate publish that stopped midway, first
         current_versions: set[str] = set()
         for target in store.graph.alias_targets(source.collection).values():
             parsed = parse_graph_collection_name(str(target)) if target else None
@@ -2363,6 +2714,9 @@ def rollback_graph_version(settings: Settings, *, source_key: str, source: KBSou
                 current_versions.add(str(parsed["graph_version"]))
         current = next(iter(current_versions)) if len(current_versions) == 1 else None
         if graph_version in current_versions:
+            if recovered:              # the recovery of an interrupted publish put it back just now
+                return {"source": source_key, "kb_id": source.kb_id, "graph_version": graph_version,
+                        "steps": ["recovered"], "recovered": recovered}
             raise ValueError(f"{graph_version} is already the active graph version of {source.kb_id}")
         required = [t for t in GRAPH_VECTOR_TYPES if t not in GRAPH_OPTIONAL_TYPES]
         missing = [graph_collection_name(source.collection, t, graph_version) for t in required
@@ -2376,7 +2730,7 @@ def rollback_graph_version(settings: Settings, *, source_key: str, source: KBSou
         target = _rollback_target_check(settings, source, store, graph_version=graph_version, force=force)
         result: dict[str, Any] = {"source": source_key, "kb_id": source.kb_id, "source_collection": source.collection,
                                   "from_graph_version": current, "graph_version": graph_version, "steps": [],
-                                  "target": target["summary"]}
+                                  "target": target["summary"], **({"recovered": recovered} if recovered else {})}
         use_neo4j = bool(getattr(settings, "graph_neo4j_import_after_build", False))
         if use_neo4j:
             intact = store.graph.projection_matches(source.kb_id, graph_version, target["neo4j_expected"])
@@ -2494,6 +2848,8 @@ def _record_rollback(con, settings: Settings, source: KBSource, *, source_key: s
         except (TypeError, ValueError):
             manifest = {}
         manifest["rollback"] = note
+        # the version is live now: a build made without publishing (--no-activate-aliases) becomes the baseline
+        manifest["intent"] = {**(manifest.get("intent") if isinstance(manifest.get("intent"), dict) else {}), "publish": True}
         con.execute("UPDATE graph_builds SET status = 'done', finished_at = ?, error = NULL, manifest_json = ? WHERE graph_build_id = ?",
                     (now, json.dumps(manifest, ensure_ascii=False), str(row["graph_build_id"])))
         return {"graph_build_id": str(row["graph_build_id"]), "record": "updated", "rejected": rejected}
@@ -2548,10 +2904,12 @@ def retire_graph(settings: Settings, *, source_key: str, source: KBSource, q: An
     guard = GraphBuildLock(settings)
     guard.acquire()
     try:
+        store = storage if storage is not None else get_storage(settings, vector_client=q)
+        from .candidates import recover_publish
+        recover_publish(settings, source, store)                    # a candidate publish that stopped midway, first
         versions = graph_retirable(settings, source)
         if not versions:
             return None
-        store = storage if storage is not None else get_storage(settings, vector_client=q)
         result: dict[str, Any] = {"source": source_key, "kb_id": source.kb_id, "retired_versions": versions, "steps": []}
         result["aliases_dropped"] = store.graph.drop_aliases(source.collection, ALL_GRAPH_VECTOR_TYPES)
         result["steps"].append("drop_qdrant_aliases")

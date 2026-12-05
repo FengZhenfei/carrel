@@ -100,6 +100,40 @@ class SectionSources:
         return replace(block, metadata=metadata)
 
 
+class NotesBoundary:
+    """Whether a chunk of a block starts inside the block's trailing notes.
+
+    The parser gives the boundary in metadata notes_from: the offset in block.text of the line that labels the
+    notes (a slide's "SPEAKER NOTES:"). A chunk is placed in the block text the way SectionSources places a
+    fragment: whitespace-free, in order, from a cursor per block. A chunk that starts after the label line gets
+    that line; one that is not found, or whose text occurs again further on, is left as it is."""
+
+    def __init__(self) -> None:
+        self.cursors: dict[str, int] = {}
+
+    def label_for(self, block: ParsedBlock, text: str) -> str | None:
+        start = block.metadata.get("notes_from")
+        original = block.text or ""
+        if not isinstance(start, int) or isinstance(start, bool) or not 0 <= start < len(original):
+            return None
+        label = original[start:].split("\n", 1)[0].strip()
+        if not label:
+            return None
+        source = compact(original)
+        boundary = len(compact(original[:start] + label))        # just after the label line
+        needle = compact(text)
+        # The first chunk renders the block title ahead of the block text (text_for_block).
+        title = compact("TITLE: " + block.title) if block.title else ""
+        if title and needle.startswith(title) and not source.startswith(needle):
+            needle = needle[len(title):]
+        cursor = self.cursors.get(block.block_id, 0)
+        at = source.find(needle, cursor) if needle else -1
+        if at < 0 or source.find(needle, at + 1) >= 0:
+            return None
+        self.cursors[block.block_id] = at + 1                    # the next chunk may repeat this one's tail
+        return label if at >= boundary else None
+
+
 def resolve_sections(block: ParsedBlock) -> ParsedBlock:
     paths = block.metadata.get("_chunk_section_paths")
     if paths is None:

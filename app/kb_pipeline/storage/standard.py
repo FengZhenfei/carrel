@@ -330,3 +330,7 @@ class StandardGraph:
     def deactivate(self, source):
         from ..graph.neo4j_import import deactivate_neo4j_graph_version
         return deactivate_neo4j_graph_version(self._settings, source=source)
+
+    def active_version(self, source):
+        from ..graph.neo4j_import import active_projection_version
+        return active_projection_version(self._settings, source=source)

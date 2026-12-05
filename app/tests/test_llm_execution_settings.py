@@ -160,3 +160,58 @@ def test_visual_parallel_requests_follow_selected_model_limit(setup, tmp_path, m
         result = caption_images_parallel(images, base_url=endpoint, api_key=key, model_id=model, concurrency=workers)
         assert len(result) == 9
     assert measure_peak(run) == limit
+
+
+def test_rename_preserves_keys_selections_and_running_job(setup, monkeypatch):
+    cfg, source = setup
+    first = service.save_llm(payload(multimodal=True, concurrency=6))
+    selected = {'vlm_model': first['name'], 'graph_llm': {'extract': first['name'], 'summarize': first['name']}}
+    with db.connect(cfg.state_db) as con:
+        discovery.set_config(con, source.kb_id, selected)
+    source = replace(source, vlm_model=first['name'])
+    old_endpoint = parse_job._vlm_endpoint(cfg, source)
+    old_fingerprint = graph_cache_fingerprint(cfg, source)
+    retry = Mock(return_value=0)
+    monkeypatch.setattr(service, 'requeue_config_failed_files', retry)
+    renamed = service.save_llm(payload(original_name=first['name'], name='新名称', api_key=''))
+    assert renamed['display_name'] == '新名称'
+    assert renamed['name'] == first['name'] and renamed['model_id'] == 'test-model'
+    assert service.reveal_llm_key(first['name'])['api_key'] == 'test-key'
+    assert parse_job._vlm_endpoint(cfg, source) == old_endpoint
+    assert resolve_llm_specs(cfg, source, ('extract',))['extract'].name == '新名称'
+    assert graph_cache_fingerprint(cfg, source) == old_fingerprint
+    assert len(service.list_llms()) == 1
+    retry.assert_not_called()
+    with db.connect(cfg.state_db) as con:
+        assert discovery.get_config(con, source.kb_id)['vlm_model'] == first['name']
+    # A new card may reuse the old label, but must never inherit its credentials or selections.
+    other = service.save_llm(payload(original_name=None, api_key='', name=first['name']))
+    assert other['name'] != first['name'] and not other['has_api_key']
+    assert other['display_name'] == first['name']
+    assert service.save_llm(payload(name=first['name'], api_key='', multimodal=True))['display_name'] == '新名称'
+
+
+def test_rename_conflicts_probe_failure_and_stale_edit(setup, monkeypatch):
+    service.save_llm(payload(name='First'))
+    service.save_llm(payload(name='Second'))
+    probe = Mock()
+    monkeypatch.setattr(service, '_probe_llm', probe)
+    with pytest.raises(ValueError, match='already in use'):
+        service.save_llm(payload(original_name='First', name='Second'))
+    with pytest.raises(ValueError, match='already in use'):
+        service.save_llm(payload(original_name=None, name='First'))
+    with pytest.raises(ValueError, match='refresh'):
+        service.save_llm(payload(original_name='Missing', name='New'))
+    probe.assert_not_called()
+    probe.side_effect = ValueError('test endpoint unavailable')
+    with pytest.raises(ValueError, match='endpoint unavailable'):
+        service.save_llm(payload(original_name='First', name='New'))
+    assert {m['display_name'] for m in service.list_llms()} == {'First', 'Second'}
+
+    def concurrent_save(*args, **kwargs):
+        monkeypatch.setattr(service, '_probe_llm', Mock())
+        service.save_llm(payload(original_name='Second', name='New'))
+    probe.side_effect = concurrent_save
+    with pytest.raises(ValueError, match='already in use'):
+        service.save_llm(payload(original_name='First', name='New'))
+    assert {m['display_name'] for m in service.list_llms()} == {'First', 'New'}

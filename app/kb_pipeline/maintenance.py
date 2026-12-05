@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable
 
 from .config import Settings
@@ -216,20 +217,13 @@ def qdrant_graph_collection_gc(
     if busy:
         return {"skipped": True, "reason": "service busy", "busy_reasons": reasons}
 
-    from .vector.qdrant import client as qdrant_client
-    from .vector.qdrant import delete_old_graph_collections
-
-    store = get_storage(settings)
-    source_collections = sorted({source.collection for source in settings.sources.values()})
-    result = store.graph.collect_vectors(
-        source_collections=source_collections,
+    return _manual_graph_gc(settings, dry_run=dry_run, collect=lambda store, sources: store.graph.collect_vectors(
+        source_collections=sorted({source.collection for source in sources}),
         retention_days=retention_days,
         dry_run=dry_run,
         delete_unparseable=delete_unparseable,
         discard_versions=superseded_unsuccessful_versions(settings),
-    )
-    result["skipped"] = False
-    return result
+    ))
 
 
 def neo4j_graph_gc(
@@ -245,16 +239,50 @@ def neo4j_graph_gc(
     if busy:
         return {"skipped": True, "reason": "service busy", "busy_reasons": reasons}
 
-    from .graph.neo4j_import import delete_old_neo4j_graph_versions
-
-    result = get_storage(settings).graph.collect_versions(
-        sources=settings.sources.values(),
+    return _manual_graph_gc(settings, dry_run=dry_run, collect=lambda store, sources: store.graph.collect_versions(
+        sources=sources,
         retention_days=retention_days,
         dry_run=dry_run,
         delete_unparseable=delete_unparseable,
         discard_versions=superseded_unsuccessful_versions(settings),
-    )
+    ))
+
+
+def _manual_graph_gc(settings: Settings, *, dry_run: bool, collect: Any) -> dict[str, object]:
+    """The manual graph GCs (qdrant-graph-gc, neo4j-graph-gc) under the build lock, as graph-gc runs, with an interrupted
+    candidate publish settled first: in its middle the aliases may name the candidate, and the version before it -- the
+    one the recovery puts back -- would look superseded and be deleted. A library whose publish is pending is left out
+    of a dry run, and out of the round when its recovery fails (2026-12-02 joint review, round 2).
+    collect(store, sources) runs the GC over the libraries given."""
+    from .graph.candidates import publish_pending, recover_publish
+
+    lock = GraphBuildLock(settings)
+    try:
+        lock.acquire()
+    except RuntimeError:
+        return {"skipped": True, "reason": "graph build running", "yielded_to": "graph_build"}
+    try:
+        store = get_storage(settings)
+        sources, publishes = [], {}
+        for source in sorted(settings.sources.values(), key=lambda s: s.kb_id):
+            if publish_pending(settings, source.collection):
+                if dry_run:
+                    publishes[source.kb_id] = {"left_out": "an interrupted candidate publish is pending"}
+                    continue
+                try:
+                    publishes[source.kb_id] = recover_publish(settings, source, store)
+                except Exception as exc:
+                    publishes[source.kb_id] = {"left_out": f"interrupted candidate publish not recovered: {exc!r}"}
+                    print(f"[graph-gc] {source.kb_id} left out: interrupted candidate publish not recovered: {exc!r}",
+                          file=sys.stderr, flush=True)
+                    continue
+            sources.append(source)
+        result = collect(store, sources)
+    finally:
+        lock.release()
     result["skipped"] = False
+    if publishes:
+        result["interrupted_publishes"] = publishes
     return result
 
 
@@ -294,6 +322,18 @@ def graph_gc(settings: Settings, *, keep_latest: int | None = None, dry_run: boo
         for key, source in sorted(settings.sources.items(), key=lambda kv: kv[1].kb_id):
             if not getattr(source, "graph_enabled", False):
                 continue
+            # an interrupted candidate publish is settled first: in its middle the aliases may name the candidate, and
+            # the version before it -- the one the recovery puts back -- would be taken for an old one and deleted
+            from .graph.candidates import publish_pending, recover_publish
+            if publish_pending(settings, source.collection):
+                if dry_run:
+                    out["sources"][source.kb_id] = {"source": key, "skipped": "an interrupted candidate publish is pending"}
+                    continue
+                try:
+                    out.setdefault("recovered_publishes", {})[source.kb_id] = recover_publish(settings, source, store)
+                except Exception as exc:
+                    out["errors"][source.kb_id] = [f"interrupted candidate publish not recovered, nothing deleted: {exc!r}"]
+                    continue
             versions: set[str] = set()
             for target in store.graph.alias_targets(source.collection).values():
                 parsed = parse_graph_collection_name(str(target)) if target else None
@@ -503,10 +543,14 @@ def stop_graph_build_now(
             break
         time.sleep(0.5)
     if status == "running" and confirmed_dead:
+        # status, finish time and reason only: the rest of the record is what resuming the version decides by (C15)
         with db.connect(settings.state_db) as con:
-            db.finish_graph_build(con, build_id, status="cancelled", error=reason)
+            if db.cancel_running_graph_build(con, build_id, error=reason):
+                status = "cancelled"
+            else:                                   # the process wrote its own terminal state in between
+                cur = con.execute("SELECT status FROM graph_builds WHERE graph_build_id=?", (build_id,)).fetchone()
+                status = str(cur["status"]) if cur is not None else "gone"
             con.commit()
-        status = "cancelled"
     entry["status"] = status
     entry["stopped"] = status != "running"
     if not entry["stopped"]:
@@ -518,7 +562,8 @@ def stop_graph_build_now(
     return entry
 
 
-def _drop_graph_data(settings: Settings, con, *, kb_id: str, collection: str, errors: list[str]) -> dict[str, Any]:
+def _drop_graph_data(settings: Settings, con, *, kb_id: str, collection: str, errors: list[str],
+                     library_goes: bool = False) -> dict[str, Any]:
     """Complete teardown of the graph-side data: the graph collections and aliases, the Neo4j projection,
     the graph build workspace and LLM cache, the per-unit extraction results, the graph_builds records,
     and the extraction constraints the LLM derived (type table / language / predicates / parent types).
@@ -530,16 +575,48 @@ def _drop_graph_data(settings: Settings, con, *, kb_id: str, collection: str, er
     the corpus**. Once the graph is gone, the basis of that induction is gone too; keeping them would only
     make the next build inherit an old constraint of unknown origin. Clearing them falls back to the
     global defaults. The sample size and the entity label model are set by hand and are not cleaned up.
+
+    library_goes: the whole library is being deleted (its corrections file goes too), so an interrupted candidate
+    publish that cannot be undone does not stop the teardown.
     """
     from . import discovery
     from .vector.qdrant import client as qdrant_client
     from .vector.qdrant import graph_collection_short_name
     from .graph.schema_flow import discard_suggest
 
-    discard_suggest(con, kb_id)
-    con.commit()  # Fence late label publication before touching graph storage/cache.
+    con.commit()        # the caller's writes: the undo below takes the writer lock from a connection of its own
 
     entry: dict[str, Any] = {}
+    # A candidate publish that stopped midway added its records to the corrections file, which outlives the graph
+    # (only deleting the library removes it): they are taken out before the record of the publish goes, or the next
+    # build would apply them. The pointers go with the graph (2026-12-02 joint review, round 2: kb reset used to
+    # remove the record only). When that fails nothing of the graph is torn down: the stores and the build records are
+    # what a later recovery needs to put the version before back, and the record stays for it (round 3: torn down
+    # anyway, the record outlived the version it names and no later operation could settle it)
+    from .graph.candidates import publish_pending, recover_publish, remove_publish_record
+    if publish_pending(settings, collection):
+        try:
+            interrupted = recover_publish(settings, SimpleNamespace(kb_id=kb_id, collection=collection), pointers=False)
+        except Exception as exc:
+            if not library_goes:
+                errors.append(f"{kb_id}: an interrupted candidate publish could not be undone, so nothing of the "
+                              f"graph was deleted; retry once it can be ({exc!r})")
+                entry["teardown_stopped"] = True
+                return entry
+            # The library goes, and its corrections file with it: there is nothing left the records would be applied
+            # from, so the record goes and the teardown goes on (round 4: a corrections file that does not parse kept
+            # the library's deletion from ever completing, with its whole graph side kept)
+            interrupted = {"outcome": "record_removed_with_the_library", "undo_error": repr(exc)}
+            try:
+                remove_publish_record(settings, collection)
+            except OSError as gone:
+                errors.append(f"{kb_id}: the record of an interrupted candidate publish could not be removed: {gone!r}")
+        if interrupted:
+            entry["interrupted_publish"] = interrupted
+    # Only now that the teardown goes on: a refused one leaves a running label extraction as it was, its task to be
+    # seen and its lease renewed (2026-12-02 review of the joint-review fixes, item 3)
+    discard_suggest(con, kb_id)
+    con.commit()  # Fence late label publication before touching graph storage/cache.
     if getattr(settings, "storage_backend", "standard") == "light":
         try:
             entry["light_graph"] = get_storage(settings).graph.drop(kb_id,collection)
@@ -560,9 +637,13 @@ def _drop_graph_data(settings: Settings, con, *, kb_id: str, collection: str, er
         removed: list[str] = []
         work = settings.graph_work_dir / "work" / short
         reports = settings.graph_work_dir / "reports" / short
-        if reports.is_dir():
-            shutil.rmtree(reports)
-            removed.append(str(reports))
+        # the candidate requests go with the graph they were for: they hold correction records and their evidence,
+        # and kept, their ids stayed taken (2026-12-02 joint review, item 6). The library's corrections file stays
+        candidates = settings.graph_work_dir / "candidates" / short
+        for folder in (reports, candidates):
+            if folder.is_dir():
+                shutil.rmtree(folder)
+                removed.append(str(folder))
         if work.exists():
             shutil.rmtree(work, ignore_errors=True)
             removed.append(str(work))
@@ -572,6 +653,10 @@ def _drop_graph_data(settings: Settings, con, *, kb_id: str, collection: str, er
                 cache.unlink(missing_ok=True)
                 if not suffix:
                     removed.append(str(cache))
+        # the label extraction replies go with the label versions they belong to (B2)
+        from .graph.label_cache import remove_label_cache
+
+        removed += remove_label_cache(settings, collection)
         if removed:
             entry["graph_workspace_removed"] = removed
     except Exception as exc:
@@ -641,6 +726,7 @@ def delete_graph_now(settings: Settings, *, kb_id: str) -> dict[str, Any]:
             row = con.execute("SELECT * FROM kb_sources WHERE kb_id=?", (kb_id,)).fetchone()
             if row is None:
                 raise KeyError(kb_id)
+            # (an interrupted candidate publish is undone first, inside: its records leave the corrections file)
             entry = _drop_graph_data(settings, con, kb_id=kb_id, collection=str(row["collection"]), errors=errors)
             # If any external delete failed, keep the toggle: otherwise the alias would still point at the old
             # collection and the Neo4j nodes would remain, while the UI believes the graph no longer exists
@@ -687,7 +773,7 @@ def _hard_delete_kb(settings: Settings, con, *, kb_id: str, collection: str, err
     # Graph artefacts would otherwise leak forever: the graph GCs only
     # iterate currently-present directories and always skip aliased
     # collections, so a vanished graph-enabled KB matched neither.
-    entry.update(_drop_graph_data(settings, con, kb_id=kb_id, collection=collection, errors=errors))
+    entry.update(_drop_graph_data(settings, con, kb_id=kb_id, collection=collection, errors=errors, library_goes=True))
     try:
         if not light:
             entry["opensearch"] = search_fts.delete_collection(settings.opensearch_url, collection=collection)

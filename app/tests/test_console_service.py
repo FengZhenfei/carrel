@@ -979,31 +979,22 @@ class LlmDeletionDecouplingTests(unittest.TestCase):
         self.assertIn("对应栏位会清空", handler)
         self.assertIn("renderConfig()", handler, "删完要重画三个下拉框")
 
-    def test_the_three_model_slots_default_to_one_model(self) -> None:
-        """All three model slots (extraction / summary / entity labels) preselect the default model when none is
-        chosen, under the same name as the backend fallback in resolve_llm_specs: what the form shows is what
-        the graph build / label extraction will actually use. Since 2026-09-09 the entity label slot is
-        preselected too -- the automatic label extraction before building a blank graph uses it, and a user
-        seeing "not selected" would assume there is no default. The community report slot was retired along
-        with GraphRAG; the console has no fourth slot."""
+    def test_the_three_model_slots_have_no_default(self) -> None:
+        """F22 (user decision 2026-11-26): the three model slots (extraction / summary / entity labels) start
+        "(not selected)", even when the registry holds a single model; the form shows what the build will use and
+        the backend refuses a step whose model is not chosen. The community report slot was retired along with
+        GraphRAG; the console has no fourth slot."""
         js = _repo_file("app/kb_server/static/app.js")
-        self.assertIn('const DEFAULT_GRAPH_LLM = "DeepSeek V4 Flash"', js)
-        # 2026-09-12: when the registry holds only one model, that is the default -- same rule as the backend's
-        # build.default_graph_llm
-        self.assertIn("state.llms.length === 1 ? state.llms[0].name", js)
-        self.assertIn("if (!picked && fallback) picked = defaultGraphLlm();", js)
+        for gone in ("DEFAULT_GRAPH_LLM", "defaultGraphLlm", "fallback: true", "state.llms.length === 1"):
+            self.assertNotIn(gone, js)
+        self.assertIn("function llmOptions(selectedName) {", js)
         svc = _repo_file("app/kb_server/service.py")
-        self.assertIn("if missing and default_graph_llm(con) is None:", svc)
+        self.assertNotIn("default_graph_llm", svc)
+        self.assertIn("steps = GRAPH_LLM_STEPS + ((GRAPH_TUNE_STEP,) if needs_label_extraction(config) else ())", svc)
         for sel in ("#cfg-ge", "#cfg-gs", "#cfg-gt"):
             self.assertEqual(js.count(f'$("{sel}").innerHTML = llmOptions('), 2)
         self.assertNotIn("#cfg-gc\"", js)
-        # Each slot passes fallback at both sites (load / draft); the model-list refresh loops over all three
-        self.assertEqual(js.count("{ fallback: true }"), 7)
         self.assertIn('["#cfg-ge", "#cfg-gs", "#cfg-gt"].forEach', js)
-        tune_lines = [ln for ln in js.splitlines() if '$("#cfg-gt").innerHTML' in ln]
-        self.assertEqual(len(tune_lines), 2)
-        for ln in tune_lines:
-            self.assertIn("fallback: true", ln)
 
     def test_spawned_builds_reread_the_env_file_instead_of_inheriting_the_web_snapshot(self) -> None:
         """2026-09-12 on the real box: after KB_GRAPH_LLM_CONCURRENCY was changed from 16 to 128 in the env
@@ -1597,7 +1588,7 @@ class ServiceFixRegressionTests(_CodexFinalTestsSupport, unittest.TestCase):
                     service.trigger_graph_build(s.kb_id)
                 with dbm.connect(state_db) as con:
                     discovery.set_config(con, s.kb_id,
-                                         {"graph_llm": {"extract": "m", "summarize": "m"}})
+                                         {"graph_llm": {"extract": "m", "summarize": "m", "tune": "m"}})
                     con.commit()
                 # Another KB holds the global build lock: say so plainly, never answer "started"
                 # (Codex 2026-09-13 F04)
@@ -2400,7 +2391,7 @@ class HardDeleteLifecycleTests(unittest.TestCase):
             stub, source = self._kb(tmp)
             _, other = self._kb(tmp, "要建图的库")
             with db.connect(stub.state_db) as con:
-                discovery.set_config(con, other.kb_id, {"graph_enabled": True, "graph_llm": {"extract": "m", "summarize": "m"}})
+                discovery.set_config(con, other.kb_id, {"graph_enabled": True, "graph_llm": {"extract": "m", "summarize": "m", "tune": "m"}})
                 con.commit()
             seen: dict[str, Any] = {}
 

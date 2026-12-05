@@ -1036,7 +1036,11 @@ class MeasurementNormalizationTests(unittest.TestCase):
         self.assertEqual(observed["suggested"], [{"predicate":"owns", "source_parent":"entity", "target_parent":"process", "count":30}])
         self.assertEqual(observed["violations"], {"owns":30})
         self.assertTrue(all(r["type_violation"] for r in rels))
-        self.assertFalse(any(traversable_relation(r) for r in rels))
+        # R1: still visible and counted, and walked at the reduced weight; only the "do not walk" control cuts them
+        self.assertTrue(all(traversable_relation(r) for r in rels))
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"KB_GRAPH_VIOLATION_WEIGHT": "0"}):
+            self.assertFalse(any(traversable_relation(r) for r in rels))
         self.assertEqual(predicate_health(rels, ents)[0]["violations"], 30)
 
     def test_endpoint_counts_are_diagnostics_for_common_and_rare_pairs(self):
@@ -1564,7 +1568,7 @@ class FactsFixRegressionTests(_CodexAudit20260906TestsSupport, _CodexFinalTestsS
         "successful empty result". Now: ask again with a correction prompt; if still malformed raise
         LLMMalformedResponse, do not cache, do not count towards the circuit breaker; an old malformed response in the
         cache is discarded and re-requested when it fails validation; the facts phase does not count as complete while
-        any unit failed extraction, unless partial publication is explicitly accepted."""
+        any unit failed extraction (since 2026-11-26 nothing accepts a partial publication)."""
         from kb_pipeline.graph.build import facts_phase_gate
         from kb_pipeline.graph.facts import FactExtractor, facts_fingerprint, facts_response_ok
         from kb_pipeline.graph.llm import ChatClient, LLMCache, LLMMalformedResponse, LLMSpec, cache_key
@@ -1609,27 +1613,29 @@ class FactsFixRegressionTests(_CodexAudit20260906TestsSupport, _CodexFinalTestsS
             with self.assertRaises(LLMMalformedResponse):
                 FactExtractor(client).extract(unit, document="d.pdf", subjects=["X"])
             cache.close()
-        facts_phase_gate([], partial_ok=False)
+        facts_phase_gate([])
         failed = [(SimpleNamespace(unit_id="u-1"), LLMMalformedResponse("x")), (SimpleNamespace(unit_id="u-2"), RuntimeError("boom"))]
-        with self.assertRaisesRegex(RuntimeError, "failed for 2 units.*u-1, u-2.*KB_GRAPH_FACTS_PARTIAL_OK"):
-            facts_phase_gate(failed, partial_ok=False)
-        facts_phase_gate(failed, partial_ok=True)
-        # 2026-09-29 audit: a unit the provider rejected for its content is a loss inherent to the corpus, the same
-        # rule as in the extraction phase; it does not fail the facts phase
+        with self.assertRaisesRegex(RuntimeError, "failed for 2 units.*u-1, u-2"):
+            facts_phase_gate(failed)
+        # zero tolerance (2026-11-26): a unit the provider rejected stops the phase too (it used to be waved through as
+        # a loss inherent to the corpus), at once and without the phase's retries
+        from kb_pipeline.graph.build import GraphUnitsRejected
         from kb_pipeline.graph.llm import LLMInputRejected
 
         rejected = [(SimpleNamespace(unit_id="u-3"), LLMInputRejected("Content Exists Risk"))]
-        facts_phase_gate(rejected, partial_ok=False)
-        with self.assertRaisesRegex(RuntimeError, "failed for 2 units.*u-1, u-2"):
-            facts_phase_gate(failed + rejected, partial_ok=False)          # real failures still stop the phase, rejections are not counted
+        with self.assertRaises(GraphUnitsRejected):
+            facts_phase_gate(rejected)
+        with self.assertRaises(GraphUnitsRejected):
+            facts_phase_gate(failed + rejected)
         build_src = _repo_file("app/kb_pipeline/graph/build.py")
         self.assertIn('"rejected_units": len(rejected_units)', build_src)
-        # 走规则抽取的单元(代码、配置、结构化 markdown)不送模型抽事实
-        self.assertIn("todo_units = [u for u in units if not det.wants(u) and u.unit_id not in table_ids and wants_facts(u, kinds.get(u.unit_id))]", build_src)
-        self.assertIn('"facts-v8"', _repo_file("app/kb_pipeline/graph/facts.py"))
+        # 走规则抽取的单元(代码、配置、结构化 markdown)不送模型抽事实;结构化 markdown 的正文送模型抽实体(F19),
+        # 事实照旧只出规则那一份(tests/test_graph_file_type_routes.py 按整次建图核对)
+        self.assertIn("todo_units = [u for u in units if not det.uses_rules(u) and u.unit_id not in table_ids and wants_facts(u, kinds.get(u.unit_id))]", build_src)
+        self.assertIn('"facts-v9"', _repo_file("app/kb_pipeline/graph/facts.py"))
         self.assertNotEqual(facts_fingerprint(spec), "")
         src = _repo_file("app/kb_pipeline/graph/build.py")
-        self.assertIn('facts_phase_gate(failed, partial_ok=_env_flag("KB_GRAPH_FACTS_PARTIAL_OK"))', src)
+        self.assertIn('facts_phase_gate(failed, incomplete=incomplete)', src)
         self.assertIn("validate=facts_response_ok", _repo_file("app/kb_pipeline/graph/facts.py"))
 
     def test_f02_unverified_glued_values_never_become_trusted_numbers(self) -> None:
@@ -1910,7 +1916,8 @@ class CurrencyTests(unittest.TestCase):
         self.assertIn("continuing states", text)
         self.assertIn("Document version, if known: (unknown)", render_facts_prompt(table, document="t.xlsx", subjects=[]))
         build = _repo_file("app/kb_pipeline/graph/build.py")
-        self.assertIn('if str((graph.get("profile") or {}).get("axis") or "") == "date":', build)    # 只对按日期组织的库开
+        # 每个库都抽叙述段,不再看画像的时间轴(2026-11-27;行为测试见 test_graph_narrative_facts)
+        self.assertNotIn('get("axis") or "") == "date"', build)
 
 
 class SeriesConditionTests(unittest.TestCase):
@@ -2110,3 +2117,104 @@ class FactAttributionTests(unittest.TestCase):
         self.assertGreater(expansion_relevance(q, "DSE", skill) * 3.0, expansion_relevance(q, "DSE", years) * 5.0)
         self.assertEqual(expansion_relevance("DSE", "DSE", years), 1.0)               # 问题只点了实体名:不改按强度的排序
         self.assertEqual(expansion_relevance("dse 的能力", "DSE", skill), expansion_relevance("能力", "", skill))   # 起点名字大小写不论都去掉
+
+
+class SubjectPageSourceTests(unittest.TestCase):
+    """C14: a subject page's 32 sources were the entity's mentions first, then the facts' sources; an entity mentioned
+    in more than 32 chunks showed facts with no source on the page."""
+
+    @staticmethod
+    def fact(i: int, *points: str) -> dict:
+        return {"id": f"f{i}", "point_ids": list(points)}
+
+    def test_shown_facts_get_a_source_without_taking_one_from_the_overview_or_relations(self) -> None:
+        from kb_pipeline.graph.compile import POINT_IDS_PER_PAGE, page_point_ids
+
+        mentions = [f"m{i}" for i in range(40)]
+        shown = [self.fact(i, f"t{i}") for i in range(3)]
+        relations = [["m5", "x1"], ["m30", "x2"], ["r9"]]          # the second one was only supported beyond slot 32
+        old = list(dict.fromkeys(mentions + ["t0", "t1", "t2"]))[:POINT_IDS_PER_PAGE]
+        self.assertFalse({"t0", "t1", "t2"} & set(old))           # before: none of the shown facts has a source
+        new = page_point_ids(shown, mentions, shown, relation_points=relations)
+        self.assertEqual(len(new), POINT_IDS_PER_PAGE)
+        self.assertTrue({"t0", "t1", "t2"} <= set(new))
+        self.assertTrue(set(mentions) & set(new))                 # the overview keeps a source
+        self.assertTrue({"m5", "x1"} & set(new))                   # a relation the old list supported still is
+        self.assertTrue(all(set(r) & set(new) for r in relations))  # and the freed slots reach the others
+
+    def test_rows_of_one_table_share_a_source(self) -> None:
+        from kb_pipeline.graph.compile import page_point_ids
+
+        mentions = [f"m{i}" for i in range(40)]
+        rows = [self.fact(i, "table-chunk", f"other{i}") for i in range(12)]
+        new = page_point_ids(rows, mentions, rows)
+        self.assertIn("table-chunk", new)
+        self.assertFalse(any(p.startswith("other") for p in new))       # one chunk covers all twelve rows
+
+    def test_a_small_page_keeps_all_its_sources(self) -> None:
+        from kb_pipeline.graph.compile import page_point_ids
+
+        mentions = ["m1", "m2"]
+        facts = [self.fact(1, "a"), self.fact(2, "b", "c")]
+        self.assertEqual(set(page_point_ids(facts[:1], mentions, facts)), {"m1", "m2", "a", "b", "c"})
+
+    def test_compiled_pages_pass_the_listed_relations_sources(self) -> None:
+        from kb_pipeline.graph import compile as compile_mod
+        from kb_pipeline.graph.units import Unit
+
+        seen: dict = {}
+        real = compile_mod.page_point_ids
+
+        def spy(shown, mentions, facts, **kw):
+            seen["relation_points"] = [list(x) for x in kw.get("relation_points") or []]
+            return real(shown, mentions, facts, **kw)
+
+        entities = [{"key": "e1", "title": "Pump A", "type": "device", "upper": "entity", "kind": "instance", "unit_ids": ["u1"],
+                     "doc_ids": ["d1"], "description": "a pump"},
+                    {"key": "e2", "title": "Valve B", "type": "device", "upper": "entity", "kind": "instance", "unit_ids": ["u1"],
+                     "doc_ids": ["d1"], "description": "a valve"}]
+        relations = [{"source_key": "e1", "target_key": "e2", "source": "Pump A", "target": "Valve B", "predicate": "feeds",
+                      "weight": 1.0, "unit_ids": ["u1"], "doc_ids": ["d1"], "description": "the pump feeds the valve"}]
+        facts = [{"id": "f1", "subject": "Pump A", "subject_key": "e1", "property": "flow", "value": "10", "value_num": 10.0,
+                  "unit": "L/min", "doc_id": "d1", "rel_path": "a.pdf", "point_ids": ["p2"], "concept": "flow", "concept_key": "c1"}]
+        graph = {"entities": entities, "relations": relations, "specs": facts, "mentions": [
+            {"entity_key": "e1", "point_id": "p1", "count": 1}], "documents": {"d1": {"rel_path": "a.pdf"}},
+            "profile": {"subject_types": ["device"]}}
+        units = [Unit(unit_id="u1", doc_id="d1", rel_path="a.pdf", section_path=["S"], block_ids=["b"], chunk_uids=["c1"],
+                      point_ids=["p1", "p3"], n_tokens=10, text="Pump A feeds Valve B.")]
+        compile_mod.page_point_ids = spy
+        try:
+            pages, _ = compile_mod.compile_pages(graph, units, out_dir=None, language="English", client=None, narrate=False)
+        finally:
+            compile_mod.page_point_ids = real
+        page = next(p for p in pages if p["kind"] == "subject" and p["entity_keys"] == ["e1"])
+        self.assertEqual(seen["relation_points"], [["p1", "p3"]])
+        self.assertTrue({"p1", "p2"} <= set(page["point_ids"]))
+
+    def test_a_series_start_and_end_lead_the_page_sources(self) -> None:
+        """The summary's series line tells a start and an end, which the body may not list (more rows than it shows):
+        Codex's review of the first C14 version found two such ends without a source among what the page returned.
+        They lead the page's sources, and the search service returns the first 16 in that order."""
+        from kb_pipeline.graph import compile as compile_mod
+        from kb_pipeline.graph.units import Unit
+
+        entity = {"key": "e1", "title": "Patient A", "type": "person", "upper": "agent", "kind": "instance", "unit_ids": ["u1"],
+                  "doc_ids": ["d1"], "description": "a patient"}
+        facts = [{"id": f"f{i}", "subject": "Patient A", "subject_key": "e1", "property": "glucose", "value": str(5 + i / 10),
+                  "value_num": 5 + i / 10, "unit": "mmol/L", "doc_id": "d1", "rel_path": "a.pdf", "point_ids": [f"fp{i}"],
+                  "concept": "glucose", "concept_key": "c1", "axis": f"20{10 + i}-01-01"} for i in range(20)]
+        mentions = [{"entity_key": "e1", "point_id": f"m{i}", "count": 1} for i in range(40)]
+        graph = {"entities": [entity], "relations": [], "specs": facts, "mentions": mentions,
+                 "documents": {"d1": {"rel_path": "a.pdf"}}, "profile": {"subject_types": ["person"]}}
+        units = [Unit(unit_id="u1", doc_id="d1", rel_path="a.pdf", section_path=["S"], block_ids=["b"], chunk_uids=["c1"],
+                      point_ids=["m0"], n_tokens=10, text="Patient A")]
+        pages, _ = compile_mod.compile_pages(graph, units, out_dir=None, language="English", client=None, narrate=False)
+        page = next(p for p in pages if p["kind"] == "subject")
+        self.assertNotIn("2029-01-01", page["text"].split("## ")[2])     # the body lists 12 of the 20 rows, not the end
+        head = page["point_ids"][:16]
+        self.assertTrue({"fp0", "fp19"} <= set(head), head)          # the series' start and end
+        self.assertTrue(any(p.startswith("m") for p in head))         # the overview keeps a source
+        # the page says its sources lead with what it shows, and the vector store keeps that for the search service
+        from kb_pipeline.graph.vectors import page_payload
+        self.assertEqual(page["point_order"], "shown_first")
+        self.assertEqual(page_payload(page, kb_id="kb", source_collection="kb", graph_version="v1")["point_order"], "shown_first")

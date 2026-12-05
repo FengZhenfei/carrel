@@ -19,6 +19,7 @@ class LightReader:
     def __init__(self, store, source, version, con):
         self.store, self.source, self.version, self.con = store, source, version, con
         self._nodes = {}
+        self._payload_rows = {}
 
     def nodes(self, kind):
         if kind not in self._nodes:
@@ -39,26 +40,63 @@ class LightReader:
             return []
         return [{**r['payload'], '_point_id': r['id']} for r in self.store.graph.vectors.rows(name)]
 
-    def lexical_seeds(self, question, scope, vector):
+    def _rows(self, kind):
+        """payloads(kind), read once per reader (one query): the lexical route filters them for every term."""
+        if kind not in self._payload_rows:
+            self._payload_rows[kind] = self.payloads(kind)
+        return self._payload_rows[kind]
+
+    def _ranked(self, kind, rows, vector, limit, using=None):
+        """The `limit` rows most similar to the question, cosine in _score: what vectors.search(predicate=...) gives,
+        searched in Lance among these rows' ids, so a term reads neither the table's payloads again nor the rows'
+        vectors into Python (compared here, an entity with 2,000 edges took 13 times as long, Codex review
+        2026-11-29). using: a named vector, the single one of an older table when it has none of that name."""
+        if not rows or limit <= 0:
+            return []
+        vectors, name, ids = self.store.graph.vectors, self.collection(kind), [r['_point_id'] for r in rows]
+        try:
+            return vectors.search_among(name, vector, limit, ids, using=using)
+        except ValueError:
+            if using is None:
+                raise
+            return vectors.search_among(name, vector, limit, ids)
+
+    def name_index(self):
+        """Graph names of this version for finding them in a question (recall.lexical_terms), built once per process."""
+        return recall.name_index(self.collection('entity'),
+                                 lambda: ((e.get('title'), e.get('aliases'), e.get('degree')) for e in self._rows('entity') if live(e)))
+
+    def lexical_seeds(self, question, scope, vector, terms=None):
+        """recall.lexical_seeds for Light: with a question vector, name matches are taken by relevance and keep their
+        cosine plus recall.LEXICAL_MATCH_BONUS; without one, stored order and the fixed scores."""
         entities, relations = {}, {}
-        all_e, all_r = self.payloads('entity'), self.payloads('relation')
-        for token in recall.lexical_tokens(question):
+        for token in (terms if terms is not None else recall.lexical_tokens(question)):
             variants = set(recall.identifier_variants(token))
-            found = [e for e in all_e if live(e) and variants.intersection(
+            named = [e for e in self._rows('entity') if live(e) and variants.intersection(
                 [e.get('title'), *(e.get('aliases') or []), *(e.get('external_ids') or [])])]
-            for e in found[:recall.LEXICAL_PER_TOKEN]:
-                entities.setdefault(str(e['gr_id']), {**e, '_token': token,
-                    '_score': recall.LEXICAL_SEED_SCORE['title' if e.get('title') in variants else 'alias']})
-            predicate = lambda r: live(r) and in_scope(r, scope) and bool(variants.intersection([r.get('source'), r.get('target')]))
-            found = (self.store.graph.vectors.search(self.collection('relation'), vector, recall.LEXICAL_PER_TOKEN * 2, predicate=predicate)
-                     if vector is not None else [r for r in all_r if predicate(r)][:recall.LEXICAL_PER_TOKEN * 2])
-            for r in found:
-                relations.setdefault(str(r['gr_id']), {**r, '_token': token, '_score': recall.LEXICAL_SEED_SCORE['relation']})
+            if vector is not None:
+                for e in self._ranked('entity', named, vector, recall.LEXICAL_PER_TOKEN):
+                    entities.setdefault(str(e['gr_id']), {**e, '_token': token, '_score': min(1.0, float(e['_score']) + recall.LEXICAL_MATCH_BONUS)})
+            else:
+                for e in named[:recall.LEXICAL_PER_TOKEN]:
+                    entities.setdefault(str(e['gr_id']), {**e, '_token': token,
+                        '_score': recall.LEXICAL_SEED_SCORE['title' if e.get('title') in variants else 'alias']})
+            ends = [r for r in self._rows('relation') if live(r) and in_scope(r, scope) and variants.intersection([r.get('source'), r.get('target')])]
+            if vector is not None:
+                for r in self._ranked('relation', ends, vector, recall.LEXICAL_PER_TOKEN * 2):
+                    relations.setdefault(str(r['gr_id']), {**r, '_token': token, '_score': min(1.0, float(r['_score']) + recall.LEXICAL_MATCH_BONUS)})
+            else:
+                for r in ends[:recall.LEXICAL_PER_TOKEN * 2]:
+                    relations.setdefault(str(r['gr_id']), {**r, '_token': token, '_score': recall.LEXICAL_SEED_SCORE['relation']})
         return list(entities.values()), list(relations.values())
 
-    def lexical_facts(self, variants, limit, scope):
-        return [r for r in self.payloads('spec') if live(r) and in_scope(r, scope)
-                and (r.get('symbol') in variants or r.get('property') in variants)][:limit]
+    def lexical_facts(self, variants, limit, scope, vector=None, fields=('symbol', 'property')):
+        """Facts whose fields hold one of the variants: with a question vector the most relevant first (cosine in
+        _score, the whole-sentence vector), otherwise in stored order."""
+        found = [r for r in self._rows('spec') if live(r) and in_scope(r, scope) and any(r.get(f) in variants for f in fields)]
+        if vector is not None:
+            return self._ranked('spec', found, vector, limit, using='text')
+        return found[:limit]
 
     def spec_dense(self, vector, limit, scope):
         merged = {}
@@ -83,6 +121,12 @@ class LightReader:
                     total_mentions=self.con.execute("SELECT count(*) FROM edges WHERE kind='MENTIONED_IN'").fetchone()[0])
 
     def adjacent(self, ids, scope, *, direction='both', traversable=False):
+        """Edges of the entities, strongest first. For walks (traversable) a type-unverified edge is ranked at its
+        effective weight, before any per-node cut, and the weight returned is that one; at weight 0 such edges are
+        left out (R1, quality.violation_weight)."""
+        from ..graph.quality import violation_weight
+
+        vf = violation_weight()
         rows = self.con.execute("""SELECT e.id, r.payload, n.payload, x.src=e.uid
             FROM nodes e JOIN edges x ON x.kind='RELATED_TO' AND (x.src=e.uid OR x.dst=e.uid)
             JOIN nodes r ON r.uid=x.rel JOIN nodes n ON n.uid=CASE WHEN x.src=e.uid THEN x.dst ELSE x.src END
@@ -94,6 +138,10 @@ class LightReader:
                 continue
             if traversable and not r.get('traversable', False):
                 continue
+            if traversable and r.get('type_violation'):
+                if vf <= 0:
+                    continue
+                r = {**r, 'weight': float(r.get('weight') or 0) * vf}
             if direction != 'both' and outgoing != (direction == 'out'):
                 continue
             out.append((eid, r, n, outgoing))

@@ -111,13 +111,60 @@ def _heading_hit(head: str, headings: Iterable[str]) -> bool:
     return bool(words) and re.search("|".join(re.escape(w) for w in words), head, re.IGNORECASE) is not None
 
 
+# A section number in front of a heading ("3.2 ", "第三章 ", "三、", "(一)", "A. ", "Appendix B: ") is not part of its
+# words. After Chapter / Section / Appendix / Part only a numeral (2, 2.1, IV, A) is the number: Part Numbering, Section
+# Overview and Section Civil Works are headings of their own
+_HEADING_NUMBER_RE = re.compile(
+    r"^\s*(?:(?:chapter|section|appendix|part)\s+(?:\d+(?:\.\d+)*|(?=[ivxlcdm])m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})(?<=[ivxlcdm])|[a-z])\b[.:)]?|第\s*[0-9一二三四五六七八九十百]+\s*[章节部分篇条]|"
+    r"[0-9]+(?:\.[0-9]+)*[.)、]?|[一二三四五六七八九十]+[、.]|[(（][0-9一二三四五六七八九十]+[)）]|[a-z][.)])\s*", re.IGNORECASE)
+_LATIN_RE = re.compile(r"[a-z0-9]", re.IGNORECASE)
+
+
+def own_heading(sections: Iterable[str]) -> str:
+    """The unit's own heading: the last level of its section path, when every section it spans has the same one;
+    "" otherwise (R2). A unit of mixed sections has no heading of its own, and neither the levels above its section
+    nor the opening of its text are one: matched there, a profile word such as 参考文献 or 报告说明 used to make the
+    body under a parent heading of that name, or a body that mentions it in its first line, boilerplate."""
+    leaves = {str(label).split(" > ")[-1].strip() for label in sections if str(label).strip() and str(label) != "(no section)"}
+    return next(iter(leaves)) if len(leaves) == 1 else ""
+
+
+def _bare_heading(text: Any) -> str:
+    head = unicodedata.normalize("NFKC", str(text or "")).strip()
+    return _HEADING_NUMBER_RE.sub("", head, count=1).strip(" \t:：.。-—_*#").casefold()
+
+
+def heading_word_hit(heading: str, words: Iterable[str]) -> bool:
+    """A heading word of the scenario profile names this heading: the whole heading (its section number aside), or
+    its first or last words, at a word boundary for Latin script ("Index" names "Subject Index" but not "Indexing
+    Strategy"). A word in the middle of a heading does not ("用户报告说明会" is not a "报告说明" page)."""
+    head = _bare_heading(heading)
+    if not head:
+        return False
+    for raw in words:
+        word = _bare_heading(raw)                      # a profile word may carry a section number too (1. 报告说明)
+        if not word:
+            continue
+        if head == word:
+            return True
+        if head.startswith(word) and not (_LATIN_RE.match(word[-1]) and _LATIN_RE.match(head[len(word)])):
+            return True
+        if head.endswith(word) and not (_LATIN_RE.match(word[0]) and _LATIN_RE.match(head[-len(word) - 1])):
+            return True
+    return False
+
+
 def unit_signals(text: str, sections: Iterable[str] = (), *, boilerplate_headings: Iterable[str] = (),
                  listing_headings: Iterable[str] = ()) -> dict[str, Any]:
     """Structural signals: TOC dot leaders, date lines, share of table rows, mean cell length, identifier density,
-    prose share, heading hints. boilerplate_headings / listing_headings: the boilerplate / listing page heading
-    words induced by this KB's profile, used as hints just like the generic word lists."""
+    prose share, heading hints. The generic hint words (strong boilerplate words, reading guides, TOC, listing) are
+    looked for in the section path and the opening of the text, as before. boilerplate_headings / listing_headings
+    are the page heading words induced by this KB's profile; since R2 they count only on the unit's own heading
+    (own_heading, heading_word_hit), and profile_boilerplate says when a boilerplate hint rests on them alone."""
     text = clean_for_signals(unicodedata.normalize("NFKC", str(text or "")))
-    head = " ".join(str(s) for s in sections if s) + " " + text[:160]
+    sections = [str(s) for s in sections if s]
+    head = " ".join(sections) + " " + text[:160]
+    own = own_heading(sections)
     lines = [ln for ln in text.splitlines() if ln.strip()]
     table_lines = [ln for ln in lines if ln.count("|") >= 2 or "<td" in ln]
     cells = [c.strip() for ln in table_lines for c in ln.split("|") if c.strip() and set(c.strip()) - set("-: ")]
@@ -127,8 +174,10 @@ def unit_signals(text: str, sections: Iterable[str] = (), *, boilerplate_heading
     segments = [seg.strip() for seg in re.split(r"[\n|]", text) if seg.strip()]
     prose_chars = sum(len(seg) for seg in segments if len(seg) >= 40 and (" " in seg or _CJK_RE.search(seg)))
     total_chars = max(1, sum(len(seg) for seg in segments))
-    hint = "boilerplate" if (_BOILER_STRONG_RE.search(head) or _READING_GUIDE_RE.search(head) or _heading_hit(head, boilerplate_headings)) else (
-        "toc" if _TOC_HINT_RE.search(head) else ("listing" if (_LISTING_HINT_RE.search(head) or _heading_hit(head, listing_headings)) else ""))
+    strong = bool(_BOILER_STRONG_RE.search(head) or _READING_GUIDE_RE.search(head))
+    profile_boilerplate = heading_word_hit(own, boilerplate_headings)
+    hint = "boilerplate" if (strong or profile_boilerplate) else (
+        "toc" if _TOC_HINT_RE.search(head) else ("listing" if (_LISTING_HINT_RE.search(head) or heading_word_hit(own, listing_headings)) else ""))
     toc_lines = sum(1 for ln in lines if _TOC_LINE_RE.match(ln))
     return {
         "toc": len(_TOC_RE.findall(text)) + (toc_lines if hint == "toc" else 0),
@@ -143,46 +192,69 @@ def unit_signals(text: str, sections: Iterable[str] = (), *, boilerplate_heading
         "greeting": bool(_GREETING_RE.search(text[:600])),
         "promo": len(_PROMO_RE.findall(text)),
         "chars": len(text),
+        # Use the section path and text opening so a conclusion can inherit its enclosing heading.
         "conclusion": bool(_CONCLUSION_HINT_RE.search(head)),
+        "conclusion_head": head,
+        "own_heading": own,
+        "profile_boilerplate": profile_boilerplate and not strong,
     }
 
 
 def classify_unit_text(text: str, sections: Iterable[str] = (), *, conclusion_headings: Iterable[str] = (),
                        boilerplate_headings: Iterable[str] = (), listing_headings: Iterable[str] = ()) -> str:
-    """Structural rules (no model call):
+    """The structural kind (classify_unit without its basis)."""
+    return classify_unit(text, sections, conclusion_headings=conclusion_headings,
+                         boilerplate_headings=boilerplate_headings, listing_headings=listing_headings)[0]
+
+
+def classify_unit(text: str, sections: Iterable[str] = (), *, conclusion_headings: Iterable[str] = (),
+                  boilerplate_headings: Iterable[str] = (), listing_headings: Iterable[str] = ()) -> tuple[str, bool]:
+    """Structural rules (no model call); returns (kind, weak). weak: boilerplate only because the unit's own heading
+    is a boilerplate heading word of this KB's scenario profile (R2): an explicit, valid body or conclusion verdict
+    of the model overturns it (merge.combine_unit_kind), and its first extraction call gets the body budget (B4).
     · TOC: >= 5 "dot leader + page number" hits, or a TOC-like heading with almost no prose in the body, or a
       TOC-like heading with >= 3 "number ... page" lines;
     · revision history / legal notice / reading guide / disclaimer: the heading or first line hits a strong hint,
       or >= 3 dates plus revision wording;
     · cover letter ("Dear Mr. X, hello"), QR-code / app promotion page (>= 2 promotion words and hardly any body);
+    · a boilerplate heading word of the profile on the unit's own heading (weak, see above);
     · listing page: more than half the lines are table rows, cells are very short and identifiers are dense
       (ball maps, ordering-code tables), or a listing hint in the heading plus a table;
-    · conclusion section: the heading hits a conclusion / summary / recommendation word (generic list + heading
-      words induced by this KB's scenario profile);
+    · conclusion section: the section path or the first 160 characters of the text carry a conclusion / summary /
+      recommendation word (generic list + heading words induced by this KB's scenario profile, their section
+      numbers aside); over-calling a conclusion costs a fact extraction, under-calling one loses its facts;
     · everything else is body. Parameter tables (AC / DC characteristics) have descriptive text in their cells
       and land in body."""
+    sections = [str(s) for s in sections if s]
     sig = unit_signals(text, sections, boilerplate_headings=boilerplate_headings, listing_headings=listing_headings)
     if sig["toc"] >= 5:
-        return "boilerplate"
-    if sig["hint"] == "boilerplate":
-        return "boilerplate"
+        return "boilerplate", False
+    if sig["hint"] == "boilerplate" and not sig["profile_boilerplate"]:
+        return "boilerplate", False
     if sig["dates"] >= 3 and sig["revision"]:
-        return "boilerplate"
+        return "boilerplate", False
     if sig["hint"] == "toc" and (sig["toc"] >= 2 or sig["prose_ratio"] < 0.3 or sig["toc_lines"] >= 3):
-        return "boilerplate"
+        return "boilerplate", False
     if sig["greeting"]:
-        return "boilerplate"
+        return "boilerplate", False
     if sig["table_ratio"] < 0.3 and (sig["promo"] >= 3 or (sig["promo"] >= 2 and sig["chars"] <= 600)):
-        return "boilerplate"      # QR-code / app promotion page: a short page dense with promotion words
+        return "boilerplate", False      # QR-code / app promotion page: a short page dense with promotion words
+    if sig["profile_boilerplate"]:
+        return "boilerplate", True
     if sig["table_ratio"] >= 0.5 and sig["cell_len"] <= 8 and sig["ident_ratio"] >= 0.4:
-        return "listing"
+        return "listing", False
     if sig["hint"] == "listing" and sig["table_ratio"] >= 0.3 and sig["prose_ratio"] < 0.4:
-        return "listing"
-    head = " ".join(str(s) for s in sections if s) + " " + clean_for_signals(unicodedata.normalize("NFKC", str(text or "")))[:160]
-    extra = [str(h).strip() for h in conclusion_headings if str(h).strip()]
-    if sig["conclusion"] or (extra and re.search("|".join(re.escape(h) for h in extra), head, re.IGNORECASE)):
-        return "conclusion"
-    return "body"
+        return "listing", False
+    # profile conclusion words: as the old rule, anywhere in the section path and the first 160 characters (both sides
+    # normalized, so 健康建议（总检） matches its own heading); a numbered word also names a heading level without its
+    # number (五、综合结论 names "5.2 综合结论"), and a word that is only a label (Part IV) still matches as written
+    extra = [unicodedata.normalize("NFKC", str(h)).strip() for h in conclusion_headings if str(h).strip()]
+    levels = [lv for s in sections for lv in str(s).split(" > ") if lv.strip()]
+    if sig["conclusion"] or (extra and (re.search("|".join(re.escape(h) for h in extra),
+                                                  unicodedata.normalize("NFKC", sig["conclusion_head"]), re.IGNORECASE)
+                                        or any(heading_word_hit(lv, extra) for lv in levels))):
+        return "conclusion", False
+    return "body", False
 
 
 @dataclass
@@ -211,6 +283,9 @@ class ChunkRef:
     source_regions: list[dict[str, Any]] = field(default_factory=list)
     code_context_sources: list[dict[str, Any]] = field(default_factory=list)
     section_paths: list[list[str]] = field(default_factory=list)
+    # the chunk was lifted out of a block of the document's text (a fenced example in Markdown: the chunker turns the
+    # fence into a code chunk of its own); a code file's own code, which the parser reads as code, is not
+    embedded: bool = False
 
 
 @dataclass
@@ -231,6 +306,9 @@ class Unit:
     # unit kind given by the structural rules (body / listing / boilerplate); the model's verdict lives in the
     # extraction result, and the combined kind is written into graph.json
     kind: str = "body"
+    # boilerplate only through a heading word of the scenario profile (classify_unit, R2): a weak call that the
+    # model's explicit verdict may overturn, extracted with the body budget (B4)
+    kind_weak: bool = False
     # unverified glued raw table strings in the unit; fact extraction marks facts holding these values untrusted (F02)
     ambiguous_values: list[str] = field(default_factory=list)
     # metrics whose estimated reading in an image description conflicted with the in-image text (the chunks'
@@ -245,6 +323,9 @@ class Unit:
     content_version: str = ""
     source_locations: list[dict[str, Any]] = field(default_factory=list)
     time_contexts: list[dict[str, Any]] = field(default_factory=list)
+    # the unit starts with a chunk that spans sibling chapters (spanned_sections): it has no common section, and its
+    # sections are all in extra_sections, none of them first
+    spans_chapters: bool = False
 
     @property
     def document_label(self) -> str:
@@ -254,6 +335,9 @@ class Unit:
 
     @property
     def section_label(self) -> str:
+        if self.spans_chapters and not self.section_path and self.extra_sections:
+            # the sections it spans, without a "(no section)" in front: every part of the chunk has one
+            return " | ".join(self.extra_sections)
         first = " > ".join(s for s in self.section_path if s) or "(no section)"
         if self.extra_sections:
             return " | ".join([first, *self.extra_sections])
@@ -272,6 +356,7 @@ class Unit:
             order=int(data.get("order") or 0), block_types=list(data.get("block_types") or []),
             extra_sections=list(data.get("extra_sections") or []),
             kind=str(data.get("kind") or "body"),
+            kind_weak=bool(data.get("kind_weak")),
             ambiguous_values=[str(x) for x in (data.get("ambiguous_values") or [])],
             value_conflicts=[dict(x) for x in (data.get("value_conflicts") or []) if isinstance(x, dict)],
             axis=str(data.get("axis") or ""),
@@ -279,6 +364,7 @@ class Unit:
             content_version=str(data.get("content_version") or ""),
             source_locations=[dict(x) for x in data.get("source_locations") or [] if isinstance(x, dict)],
             time_contexts=[dict(x) for x in data.get("time_contexts") or [] if isinstance(x, dict)],
+            spans_chapters=bool(data.get("spans_chapters")),
         )
 
 
@@ -343,6 +429,7 @@ def fetch_chunk_payloads(q: Any, collection: str, ledger: Iterable[dict[str, Any
                 source_locator=dict(payload.get("source_locator") or {}),
                 source_regions=list(payload.get("source_regions") or []),
                 code_context_sources=list(payload.get("code_context_sources") or []),
+                embedded=bool(payload.get("embedded_source")),
             ))
     return out
 
@@ -359,9 +446,40 @@ def dedupe_overlap(previous: str, text: str, *, min_chars: int = MIN_OVERLAP_CHA
     return text
 
 
+def spanned_sections(c: ChunkRef) -> list[list[str]]:
+    """The sections of a chunk that spans sibling chapters; [] for any other chunk. Such a chunk is kept whole and
+    has no common section_path (parse patch 10, plan 2B-A); the paths it covers are in section_paths. A chunk with
+    a part outside any section (an empty path among them) or with a single path does not count: its "(no section)"
+    stays, since part of it really has none."""
+    if c.section_path:
+        return []
+    paths: list[list[str]] = []
+    for raw in c.section_paths or []:
+        path = [str(x) for x in (raw or []) if str(x).strip()]
+        if not path:
+            return []
+        if path not in paths:
+            paths.append(path)
+    return paths if len(paths) >= 2 else []
+
+
+def _unlabelled_part(c: ChunkRef) -> bool:
+    """The chunk has a part outside any section: no section path, or an empty path among its section_paths."""
+    if c.section_path:
+        return False
+    return not c.section_paths or any(not [x for x in (p or []) if str(x).strip()] for p in c.section_paths)
+
+
+def _section_key(c: ChunkRef) -> tuple:
+    """What counts as "the same section" when units are cut: the section path, or for a chunk spanning sibling
+    chapters the set of paths it covers -- two such chunks used to compare as the same empty section."""
+    spanned = spanned_sections(c)
+    return tuple(tuple(p) for p in spanned) if spanned else tuple(c.section_path)
+
+
 def _flush(unit_chunks: list[ChunkRef], texts: list[str], *, kb_id: str, order: int,
            conclusion_headings: Iterable[str] = (), boilerplate_headings: Iterable[str] = (),
-           listing_headings: Iterable[str] = ()) -> Unit | None:
+           listing_headings: Iterable[str] = (), at_cut: bool = False) -> Unit | None:
     if not unit_chunks:
         return None
     text = "\n\n".join(t for t in texts if t.strip()).strip()
@@ -380,23 +498,40 @@ def _flush(unit_chunks: list[ChunkRef], texts: list[str], *, kb_id: str, order: 
                 label = " > ".join(x for x in path if x) or "(no section)"
                 if label not in extra:
                     extra.append(label)
-    sections = [" > ".join(x for x in first.section_path if x), *extra]
+    # a unit starting with a chunk that spans sibling chapters has no lead section: its sections are the ones it
+    # covers, without an empty string in front -- unless a later chunk of the unit has a part outside any section,
+    # which keeps its "(no section)"
+    spanning = bool(spanned_sections(first)) and not any(_unlabelled_part(c) for c in unit_chunks[1:])
+    sections = list(extra) if spanning else [" > ".join(x for x in first.section_path if x), *extra]
     render_tag = table_render_tag(text)
     if any(c.section_paths for c in unit_chunks):
         # Section context is part of the extraction input even if the body is unchanged.
         context_tag = hashlib.sha256(json.dumps(sections, ensure_ascii=False).encode()).hexdigest()[:16]
         render_tag += "|sections-v1:" + context_tag
-    kind = "body" if any(str(c.block_type) == "code" for c in unit_chunks) else classify_unit_text(
+    kind, weak = ("body", False) if any(str(c.block_type) == "code" for c in unit_chunks) else classify_unit(
         text, sections, conclusion_headings=conclusion_headings,
         boilerplate_headings=boilerplate_headings, listing_headings=listing_headings)
     if kind in {"boilerplate", "listing"} and any(c.section_paths for c in unit_chunks):
-        # One crossed heading must not suppress substantive neighbouring evidence.
-        if any(classify_unit_text(c.text, [" > ".join(c.section_path)],
+        # One crossed heading must not suppress substantive neighbouring evidence. A chunk spanning sibling chapters
+        # is judged under each of its own headings (it used to be judged under none): substantive under any of them
+        # keeps the unit
+        def own_labels(c: ChunkRef) -> list[str]:
+            return [" > ".join(p) for p in spanned_sections(c)] or [" > ".join(c.section_path)]
+
+        if any(classify_unit_text(c.text, [label],
                     conclusion_headings=conclusion_headings, boilerplate_headings=boilerplate_headings,
-                    listing_headings=listing_headings) in {"body", "conclusion"} for c in unit_chunks):
-            kind = "body"
+                    listing_headings=listing_headings) in {"body", "conclusion"}
+               for c in unit_chunks for label in own_labels(c)):
+            kind, weak = "body", False
+    if at_cut and kind == "boilerplate":
+        # A unit the boilerplate cut of build_units made (R7) is boilerplate the model's explicit body or conclusion
+        # verdict overturns, as one called so by a profile heading word is: a body section whose heading has a
+        # boilerplate word (Item 3. Legal Proceedings, 2 商标, Contact information) was kept as body among its
+        # neighbours by the rescue above, and alone became boilerplate nothing could overturn (a second review)
+        weak = True
     return Unit(
         kind=kind,
+        kind_weak=weak,
         unit_id=unit_id_for(kb_id, first.doc_id, text, positions=[c.chunk_index for c in unit_chunks], render_tag=render_tag),
         doc_id=first.doc_id,
         content_version=first.content_version,
@@ -416,6 +551,7 @@ def _flush(unit_chunks: list[ChunkRef], texts: list[str], *, kb_id: str, order: 
                            **({"regions": ch.source_regions} if ch.source_regions else {}),
                            **({"context_sources": ch.code_context_sources} if ch.code_context_sources else {})}
                           for ch in unit_chunks if ch.source_locator or ch.source_regions or ch.code_context_sources],
+        spans_chapters=spanning,
     )
 
 
@@ -429,7 +565,7 @@ def build_units(chunks: list[ChunkRef], *, kb_id: str, unit_chunks: int = DEFAUL
     axes: {doc_id: axis value}."""
     limit = max(1, int(unit_chunks))
     headings = tuple(str(h) for h in conclusion_headings if str(h).strip())
-    boiler = tuple(str(h) for h in boilerplate_headings if str(h).strip())
+    boiler_heads = tuple(str(h) for h in boilerplate_headings if str(h).strip())
     listing = tuple(str(h) for h in listing_headings if str(h).strip())
     axes = axes or {}
     fold_min = max(1, (limit + 1) // 2)
@@ -445,51 +581,87 @@ def build_units(chunks: list[ChunkRef], *, kb_id: str, unit_chunks: int = DEFAUL
         block_sizes: dict[str, int] = {}
         for c in doc_chunks:
             block_sizes[c.block_id] = block_sizes.get(c.block_id, 0) + 1
-        current: list[ChunkRef] = []
-        texts: list[str] = []
-        pending_table: str | None = None      # the table block currently being absorbed as a whole
 
-        def flush() -> None:
-            nonlocal current, texts, order
-            unit = _flush(current, texts, kb_id=kb_id, order=order, conclusion_headings=headings, boilerplate_headings=boiler, listing_headings=listing)
+        def boiler(c: ChunkRef) -> bool:
+            """The chunk's section headings say boilerplate: a strong boilerplate word (acknowledgements, copyright,
+            legal notice, revision history) or a boilerplate heading word of the profile (references, appendix). The
+            headings only: a chunk cut off by what its text says would start a unit with that text, and the unit's
+            opening decides its kind -- a Results section opening "As acknowledged by the reviewers" became
+            boilerplate the model could not overturn, and the rest of the section with it; one interview answer with
+            two promotion words likewise (an independent review). Not the table-of-contents hint, which a heading such
+            as "Kit contents" or "3.2 Moisture contents" also hits. A code chunk never is."""
+            if str(c.block_type) == "code":
+                return False
+            labels = [" > ".join(str(x) for x in p if str(x).strip()) for p in (c.section_paths or [c.section_path])]
+            return unit_signals("", [x for x in labels if x], boilerplate_headings=boiler_heads,
+                                listing_headings=listing)["hint"] == "boilerplate"
+
+        def group(r7: bool) -> list[tuple[list[ChunkRef], list[str], bool]]:
+            """The document's chunks cut into units, as (chunks, texts, next to a boilerplate cut); r7: with the cut."""
+            groups: list[tuple[list[ChunkRef], list[str], bool]] = []
+            current: list[ChunkRef] = []
+            texts: list[str] = []
+            pending_table: str | None = None      # the table block currently being absorbed as a whole
+            cut_before = False                    # the unit being built starts where the boilerplate cut was made
+
+            def flush(cut: bool = False) -> None:
+                nonlocal current, texts, cut_before
+                if current:
+                    groups.append((current, texts, cut or cut_before))
+                current, texts = [], []
+                cut_before = cut
+
+            for c in doc_chunks:
+                section = _section_key(c)
+                same_table = pending_table is not None and c.block_id == pending_table
+                if current and not same_table:
+                    if context_key(time_scopes[c.chunk_uid]) != context_key(time_scopes[current[0].chunk_uid]):
+                        flush()                                   # no time scope may bleed into its sibling
+                    elif limit == 1:
+                        flush()                                   # no merging: one chunk per unit
+                    elif (r7 and any("".join(t).strip() for _, t, _ in groups)
+                          and section != _section_key(current[-1]) and boiler(c) != boiler(current[-1])):
+                        # Keep boilerplate and an adjacent chapter body in separate units. Preserve the
+                        # first unit's opening context for document date and version extraction.
+                        flush(cut=True)
+                    elif section != _section_key(current[0]) and len(current) >= fold_min:
+                        flush()
+                    elif c.block_type in TABLE_BLOCK_TYPES and c.block_id != current[-1].block_id:
+                        whole = block_sizes.get(c.block_id, 1)
+                        # a table that fits joins the current unit; otherwise start a new unit that holds the whole
+                        # table. A full unit is cut before any table: the first chunk of a table too long to keep whole
+                        # used to go into it, one chunk over the limit (C17(d)); such a table is then cut by size
+                        if len(current) >= limit or (len(current) + whole > limit and whole <= 2 * limit):
+                            flush()
+                    elif len(current) >= limit:
+                        flush()
+                piece = c.text
+                if current and current[-1].block_id == c.block_id and current[-1].chunk_index + 1 == c.chunk_index:
+                    piece = dedupe_overlap(texts[-1], piece)
+                    if piece:
+                        texts[-1] = (texts[-1].rstrip() + ("\n" if texts[-1].rstrip().endswith("|") else " ") + piece)
+                    current.append(c)
+                else:
+                    current.append(c)
+                    texts.append(piece)
+                if c.block_type in TABLE_BLOCK_TYPES and limit > 1:
+                    pending_table = c.block_id if block_sizes.get(c.block_id, 1) <= 2 * limit else None
+                else:
+                    pending_table = None
+            flush()
+            return groups
+
+        # Mark only units newly created by the boilerplate cut. An existing unit keeps its kind
+        # and extraction budget because its cache key does not distinguish budgets.
+        old = {tuple(c.chunk_uid for c in g) for g, _, _ in group(False)}
+        for g, texts, at_cut in group(True):
+            unit = _flush(g, texts, kb_id=kb_id, order=order, conclusion_headings=headings, boilerplate_headings=boiler_heads,
+                          listing_headings=listing, at_cut=at_cut and tuple(c.chunk_uid for c in g) not in old)
             if unit is not None:
                 unit.axis = str(axes.get(unit.doc_id) or "")
-                unit.time_contexts = time_scopes[current[0].chunk_uid]
+                unit.time_contexts = time_scopes[g[0].chunk_uid]
                 units.append(unit)
                 order += 1
-            current, texts = [], []
-
-        for c in doc_chunks:
-            section = tuple(c.section_path)
-            same_table = pending_table is not None and c.block_id == pending_table
-            if current and not same_table:
-                if context_key(time_scopes[c.chunk_uid]) != context_key(time_scopes[current[0].chunk_uid]):
-                    flush()                                   # no time scope may bleed into its sibling
-                elif limit == 1:
-                    flush()                                   # no merging: one chunk per unit
-                elif section != tuple(current[0].section_path) and len(current) >= fold_min:
-                    flush()
-                elif c.block_type in TABLE_BLOCK_TYPES and c.block_id != current[-1].block_id:
-                    whole = block_sizes.get(c.block_id, 1)
-                    # a table that fits joins the current unit; otherwise start a new unit that holds the whole table
-                    if len(current) + whole > limit and whole <= 2 * limit:
-                        flush()
-                elif len(current) >= limit:
-                    flush()
-            piece = c.text
-            if current and current[-1].block_id == c.block_id and current[-1].chunk_index + 1 == c.chunk_index:
-                piece = dedupe_overlap(texts[-1], piece)
-                if piece:
-                    texts[-1] = (texts[-1].rstrip() + ("\n" if texts[-1].rstrip().endswith("|") else " ") + piece)
-                current.append(c)
-            else:
-                current.append(c)
-                texts.append(piece)
-            if c.block_type in TABLE_BLOCK_TYPES and limit > 1:
-                pending_table = c.block_id if block_sizes.get(c.block_id, 1) <= 2 * limit else None
-            else:
-                pending_table = None
-        flush()
     seen: set[str] = set()
     for unit in units:
         if unit.unit_id in seen:

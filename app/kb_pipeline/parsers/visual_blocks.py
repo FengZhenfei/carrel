@@ -235,7 +235,7 @@ def enrich_blocks_with_vlm(
         )
         if data.get("error"):
             block.metadata["vlm_status"] = "failed"
-            block.metadata["vlm_error"] = data.get("error")
+            block.metadata["vlm_error"] = str(data.get("error") or "unknown")    # a kind (vlm_error_kind), not a message
     return blocks
 
 
@@ -261,6 +261,19 @@ def vlm_failure_summary(blocks: list[ParsedBlock]) -> dict[str, int]:
         if str((block.metadata or {}).get("vlm_status") or "") == "failed":
             failed += 1
     return {"visual_blocks": total, "vlm_failed": failed}
+
+
+def vlm_failure_reasons(blocks: list[ParsedBlock], limit: int = 3) -> str:
+    """'HTTP 401 ×3, timeout ×1': the kinds of the failed descriptions (vlm_error), most frequent first, for the job
+    record and the console."""
+    counts: dict[str, int] = {}
+    for block in blocks:
+        if went_through_vlm(block) and str((block.metadata or {}).get("vlm_status") or "") == "failed":
+            kind = str((block.metadata or {}).get("vlm_error") or "unknown")
+            counts[kind] = counts.get(kind, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    text = ", ".join(f"{kind} ×{n}" for kind, n in ranked[:limit])
+    return text + (", …" if len(ranked) > limit else "")
 
 
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -344,13 +357,22 @@ def tidy_visual_blocks(blocks: list[ParsedBlock], *, max_tokens: int = VISUAL_TE
     """Apply tidy_visual_text to the text of image / chart blocks. For a block that went through the
     VLM, text already holds "VISUAL SUMMARY / FACTS / ..." plus its own reading (see
     enrich_blocks_with_vlm), so the budget governs the whole passage; the caption lives in caption and
-    is unaffected. Returns the number of blocks changed."""
+    is unaffected. A table read as a picture that holds lines a later page prints keeps its text whole:
+    it is all printed text, and the chunker cuts it. Returns the number of blocks changed."""
     changed = 0
     for block in blocks:
         if block.block_type not in {"image", "chart", "vision"} or not (block.text or "").strip():
             continue
         if block.metadata.get("visual_source_preserved"):
             # Model-only noise was cleaned before native text was appended.
+            continue
+        if block.metadata.get("image_only_table") and block.metadata.get("table_continuation_text"):
+            # A table read as a picture on more than one page (table_repair.route_image_only_tables) whose picture was
+            # not described (one the model is not given, vision.filter.degenerate_image): its text is what the pages
+            # print, the first page's after its label and the lines a later page prints that it lacks
+            # (table_repair.supplement_table_continuations), and none of it is the model's. Cut to the budget, the
+            # lines of the later page were lost without a trace: a header that page prints again took the budget,
+            # and the reading under it was not indexed. The chunker cuts it at its label (chunker.split_visual_text).
             continue
         kind = str(block.metadata.get("visual_kind") or "")
         # Complete structured facts are partitioned by the chunker. Truncating here

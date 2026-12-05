@@ -46,6 +46,7 @@ class SearchRequest(BaseModel):
     image_b64: str | None = Field(default=None, max_length=12_000_000)   # 图→图(Q17):调用方给图片,base64 或 data URL
     history: bool = False                                                 # 被取代 / 归档的文档、旧的说法也要
     as_of: str | None = Field(default=None, pattern=AS_OF_PATTERN)        # 回看某一天
+    graph_versions: dict[str, str] | None = None                          # 库 → 读这个保留着的版本(候选),不读现行的
 
 
 class ContextRequest(BaseModel):
@@ -61,6 +62,7 @@ class ContextRequest(BaseModel):
 
 class NeighborsRequest(BaseModel):
     graph_version: str | None = Field(default=None, min_length=1, max_length=200)
+    read_version: str | None = Field(default=None, min_length=1, max_length=200)    # 读这个保留着的版本(候选)
     kb_id: str
     entity: str | None = Field(default=None, max_length=200)      # entity title or alias (case-insensitive)
     entity_id: str | None = Field(default=None, max_length=200)   # or the entity id directly (the id from a previous response)
@@ -86,6 +88,7 @@ class EntitiesRequest(BaseModel):
 
 class FactsRequest(BaseModel):
     graph_version: str | None = Field(default=None, min_length=1, max_length=200)
+    read_version: str | None = Field(default=None, min_length=1, max_length=200)    # 读这个保留着的版本(候选)
     content_version: str | None = Field(default=None, min_length=1, max_length=200)
     kb_id: str
     subject: str | None = Field(default=None, max_length=200)      # 主体的标题或别名(不分大小写)
@@ -238,7 +241,8 @@ def _log_search(out: dict[str, Any]) -> None:
 @router.post("/search", dependencies=[Depends(require_token)])
 def search(req: SearchRequest) -> dict[str, Any]:
     out = _wrap(service.search, req.question, kbs=req.kbs, top_k=req.top_k, hints=req.hints, with_context=req.context, graph_readback=req.graph_readback,
-                explain=req.explain, image_bytes=_decode_image(req.image_b64), history=req.history, as_of=req.as_of)
+                explain=req.explain, image_bytes=_decode_image(req.image_b64), history=req.history, as_of=req.as_of,
+                graph_versions=req.graph_versions)
     _log_search(out)
     return out
 
@@ -262,7 +266,8 @@ def crop(req: CropRequest) -> Response:
 @router.post("/graph/neighbors", dependencies=[Depends(require_token)])
 def graph_neighbors(req: NeighborsRequest) -> dict[str, Any]:
     return _wrap(service.graph_neighbors, req.kb_id, entity=req.entity, entity_id=req.entity_id, limit=req.limit, types=req.types,
-                 direction=req.direction, history=req.history, as_of=req.as_of, expected_graph_version=req.graph_version)
+                 direction=req.direction, history=req.history, as_of=req.as_of, expected_graph_version=req.graph_version,
+                 read_version=req.read_version)
 
 
 @router.post("/graph/entities", dependencies=[Depends(require_token)])
@@ -276,7 +281,7 @@ def graph_facts(req: FactsRequest) -> dict[str, Any]:
     return _wrap(service.graph_facts, req.kb_id, subject=req.subject, subject_id=req.subject_id, prop=req.prop, match=req.match,
                  expected_graph_version=req.graph_version, content_version=req.content_version,
                  doc_id=req.doc_id, rel_path=req.rel_path, conflict_only=req.conflict_only, history=req.history, as_of=req.as_of,
-                 limit=req.limit, offset=req.offset)
+                 limit=req.limit, offset=req.offset, read_version=req.read_version)
 
 
 @router.post("/graph/schema", dependencies=[Depends(require_token)])

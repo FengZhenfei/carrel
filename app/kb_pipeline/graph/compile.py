@@ -22,7 +22,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import prompts
 from .facts import comparable_number, conditions_text, symbol_only_value, values_text, when_text
@@ -188,13 +188,18 @@ def _part_fact_text(f: dict[str, Any], *, L: dict[str, str] | None = None, narra
     return text + (f"({extra[:40]})" if extra else "") + (f" [{quality}]" if quality else "")
 
 
-def parts_index(relations: list[dict[str, Any]], entities: list[dict[str, Any]]) -> dict[str, list[str]]:
+def parts_index(relations: list[dict[str, Any]], entities: list[dict[str, Any]], *,
+                unverified: set[tuple[str, str]] | None = None) -> dict[str, list[str]]:
     """组成关系 → {整体: [部分]}:两个方向都认(ontology.composition_ends),版式、引用关系不算,自己连自己不算。
-    部分只认实例:类别名(「技能」「模块」)不是哪一个具体的组成部分。"""
+    部分只认实例:类别名(「技能」「模块」)不是哪一个具体的组成部分。
+    R1: a type-unverified composition edge is walked now, so it can name a part. The index keeps only part keys and
+    cannot carry a weight, so the order says how well each part is supported: parts reached through an edge whose
+    types fit come first, then by the edge's evidence (units); a pair reached only through an unverified edge goes
+    into unverified when given."""
     from ..ontology import composition_ends
 
     by_key = {str(e["key"]): e for e in entities}
-    out: dict[str, list[str]] = defaultdict(list)
+    best: dict[tuple[str, str], tuple[bool, int]] = {}
     for r in relations:
         if r.get("boilerplate") or r.get("reference") or not traversable_relation(r):
             continue
@@ -205,8 +210,14 @@ def parts_index(relations: list[dict[str, Any]], entities: list[dict[str, Any]])
         e = by_key.get(part)
         if not whole or whole == part or e is None or e.get("kind") == "class" or e.get("boilerplate") or e.get("reference"):
             continue
-        if part not in out[whole]:
-            out[whole].append(part)
+        support = (not r.get("type_violation"), int(r.get("evidence") or 0))
+        if (whole, part) not in best or support > best[(whole, part)]:
+            best[(whole, part)] = support
+    out: dict[str, list[str]] = defaultdict(list)
+    for (whole, part), (verified, _evidence) in sorted(best.items(), key=lambda kv: (not kv[1][0], -kv[1][1])):
+        out[whole].append(part)
+        if not verified and unverified is not None:
+            unverified.add((whole, part))
     return dict(out)
 
 
@@ -215,19 +226,23 @@ def _parts_section(parts: list[dict[str, Any]], facts_by_subject: dict[str, list
     """主体页的「组成部分」一节:一个部分一行,带它名下最多 FACTS_PER_PART 条事实(有标记的在前,其余按轴从新到旧),事实多的
     部分在前。另有主体页的部分只列名字和事实数:组成关系里常有「平台 包含 某个独立产品」这种噪声,把一个上百条事实的实体
     整段搬进来会淹没这一页。返回 (页面行, 叙述输入行, 列出的事实)。"""
+    # parts whose composition edge has unverified types (R1) after the others, then by facts
     with_facts = sorted((p for p in parts if facts_by_subject.get(str(p["key"]))),
-                        key=lambda p: (-len(facts_by_subject[str(p["key"])]), str(p.get("title") or "")))
+                        key=lambda p: (bool(p.get("_unverified")), -len(facts_by_subject[str(p["key"])]), str(p.get("title") or "")))
     if not with_facts:
         return [], [], []
     lines = [f"## {L['parts']}", ""]
-    narrate = list(lines)
+    narrate: list[str] = []              # parts known only through a type-unverified edge (R1) are left out here
     shown_facts: list[dict[str, Any]] = []
     refs: list[str] = []
+    narrate_refs: list[str] = []
     listed = 0
     for p in with_facts:
         rows = facts_by_subject[str(p["key"])]
         if str(p["key"]) in paged:
             refs.append(L["part_ref"].format(title=p.get("title") or p["key"], n=len(rows)))
+            if not p.get("_unverified"):
+                narrate_refs.append(refs[-1])
             continue
         if listed >= PARTS_PER_PAGE:
             continue
@@ -241,14 +256,14 @@ def _parts_section(parts: list[dict[str, Any]], facts_by_subject: dict[str, list
         more = [L["more"].format(n=len(rows) - FACTS_PER_PART)] if len(rows) > FACTS_PER_PART else []
         lines.append(head + "; ".join([_part_fact_text(r, L=L) for r in shown] + more))
         kept = [r for r in shown if not symbol_only_value(r)]          # 与事实一节同一口径:符号值不进叙述输入
-        if kept:
+        if kept and not p.get("_unverified"):
             narrate.append(head + "; ".join([_part_fact_text(r, L=L, narrative=True) for r in kept] + more))
         shown_facts += shown
     if refs:
-        line = "- " + L["list_sep"].join(refs)
-        lines.append(line)
-        narrate.append(line)
-    return lines + [""], narrate + [""], shown_facts
+        lines.append("- " + L["list_sep"].join(refs))
+    if narrate_refs:
+        narrate.append("- " + L["list_sep"].join(narrate_refs))
+    return lines + [""], ([f"## {L['parts']}", ""] + narrate + [""]) if narrate else [], shown_facts
 
 
 def _facts_by_subject(facts: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -314,53 +329,142 @@ def _trend(rows: list[dict[str, Any]], L: dict[str, str]) -> str:
     return L["trend_mixed"]
 
 
+def _series_ends(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The start and end a series line tells (_series_line), [] when it tells no trend."""
+    pending = sum(_unresolved(r) for r in rows)
+    rows = [r for r in rows if not _unresolved(r)]
+    if not rows or pending and len({fact_axis(r) for r in rows}) < 2:
+        return []
+    # 起点 / 终点优先取带数值的行:同一轴上「6.22 mmol/L」与汇总表的「增高」并存时,说数值
+    numeric = [r for r in rows if _numeric(r) is not None]
+    first = next((r for r in rows if _numeric(r) is not None), rows[0]) if numeric else rows[0]
+    last = next((r for r in reversed(rows) if _numeric(r) is not None), rows[-1]) if numeric else rows[-1]
+    return [first, last]
+
+
 def _series_line(rows: list[dict[str, Any]], L: dict[str, str]) -> str:
     pending = sum(_unresolved(r) for r in rows)
     rows = [r for r in rows if not _unresolved(r)]
     if pending and len({fact_axis(r) for r in rows}) < 2:
         return L["quality_no_trend"].format(n=pending)
-    # 起点 / 终点优先取带数值的行:同一轴上「6.22 mmol/L」与汇总表的「增高」并存时,说数值
-    numeric = [r for r in rows if _numeric(r) is not None]
-    first = next((r for r in rows if _numeric(r) is not None), rows[0]) if numeric else rows[0]
-    last = next((r for r in reversed(rows) if _numeric(r) is not None), rows[-1]) if numeric else rows[-1]
+    first, last = _series_ends(rows)
     line = L["series_summary"].format(
         concept=str(first.get("concept") or first.get("property") or ""), first_when=when_text(first) or "-",
         first=values_text(first), last_when=when_text(last) or "-", last=values_text(last), trend=_trend(rows, L), n=len(rows))
     return line + ("; " + L["quality_omitted"].format(n=pending) if pending else "")
 
 
+def page_point_ids(shown: list[dict[str, Any]], mentions: list[str], facts: list[dict[str, Any]], *,
+                   relation_points: Iterable[Iterable[str]] = ()) -> list[str]:
+    """A subject page's POINT_IDS_PER_PAGE sources.
+
+    The list used to be the entity's mentions first, then the facts' sources, cut at 32: an entity mentioned in
+    more than 32 chunks left the page with no source for the facts it shows (C14). That list stays the baseline,
+    and nothing it gave a source loses it: the overview (the entity's mentions), each fact shown in the page body,
+    each relation listed. First a small set of chunks that still supports all of those is chosen; the slots this
+    frees go to the shown facts and relations the baseline left without a source; the rest is filled in the
+    baseline's order. Chunks are taken one at a time, each time the one supporting the most items still open (ties
+    go to the entity's mentions, then to the facts in page order), so the rows of one table share a chunk. When
+    that would need more chunks than the baseline, the page keeps the baseline. Each fact keeps its whole evidence
+    in its own point_ids."""
+    baseline = list(dict.fromkeys([str(p) for p in mentions if p]
+                                  + [str(x) for f in facts for x in (f.get("point_ids") or []) if x]))[:POINT_IDS_PER_PAGE]
+    needs: list[set[str]] = []
+    if mentions:
+        needs.append({str(p) for p in mentions if p})
+    needs += [{str(p) for p in (f.get("point_ids") or []) if p} for f in shown]
+    needs += [{str(p) for p in points if p} for points in relation_points]
+    needs = [n for n in needs if n]
+    base = set(baseline)
+    kept = [n for n in needs if n & base]            # supported by the baseline: must stay supported
+    missing = [n for n in needs if not n & base]
+    preference: dict[str, int] = {}
+    for p in [*baseline, *(str(x) for f in [*shown, *facts] for x in (f.get("point_ids") or []))]:
+        preference.setdefault(str(p), len(preference))
+    chosen: list[str] = []
+
+    def cover(open_needs: list[set[str]], also: list[set[str]], limit: int) -> list[set[str]]:
+        while open_needs and len(chosen) < limit:
+            counts: dict[str, int] = defaultdict(int)
+            for need in open_needs:
+                for p in need:
+                    counts[p] += 1
+            extra: dict[str, int] = defaultdict(int)
+            for need in also:
+                for p in need:
+                    extra[p] += 1
+            best = min(counts, key=lambda p: (-counts[p], -extra[p], preference.get(p, len(preference)), p))
+            chosen.append(best)
+            open_needs = [n for n in open_needs if best not in n]
+            also = [n for n in also if best not in n]
+        return also
+
+    missing = cover(kept, missing, len(baseline))
+    if any(not (n & set(chosen)) for n in kept):
+        return baseline
+    cover(missing, [], POINT_IDS_PER_PAGE)
+    seen = set(chosen)
+    for p in [*baseline, *(str(x) for f in facts for x in (f.get("point_ids") or []) if x)]:
+        if len(chosen) >= POINT_IDS_PER_PAGE:
+            break
+        if p not in seen:
+            chosen.append(p)
+            seen.add(p)
+    return chosen
+
+
 def build_subject_page(entity: dict[str, Any], facts: list[dict[str, Any]], relations: list[dict[str, Any]],
                        *, L: dict[str, str], documents: dict[str, dict[str, Any]], mention_points: dict[str, list[str]],
                        profile: dict[str, Any], entity_titles: dict[str, str], parts: list[dict[str, Any]] | None = None,
-                       facts_by_subject: dict[str, list[dict[str, Any]]] | None = None, paged: set[str] | None = None) -> dict[str, Any]:
-    """parts:组成部分实体(parts_index);facts_by_subject:各部分的事实;paged:另有主体页的实体键。"""
+                       facts_by_subject: dict[str, list[dict[str, Any]]] | None = None, paged: set[str] | None = None,
+                       unit_points: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """parts:组成部分实体(parts_index);facts_by_subject:各部分的事实;paged:另有主体页的实体键;
+    unit_points:单元 → 切片(列出的关系按它找来源)。"""
     key = str(entity["key"])
     title = str(entity.get("title") or key)
     rel_paths = {d: str(v.get("rel_path") or "") for d, v in documents.items()}
     part_lines, part_narrate, part_facts = _parts_section(parts or [], facts_by_subject or {}, paged or set(), L=L)
+    # the narration input sees the page as the old code built it: without the parts known only through a
+    # type-unverified edge (R1), in its counts, its quality note and its sources as well as in its parts section
+    verified = [p for p in parts or [] if not p.get("_unverified")]
+    shown = {id(f) for f in part_facts}
+    narr_part_facts = [f for p in verified for f in (facts_by_subject or {}).get(str(p["key"]), []) if id(f) in shown]
+
+    def page_docs(part_list: list[dict[str, Any]], part_rows: list[dict[str, Any]]) -> list[str]:
+        return list(dict.fromkeys([str(d) for d in (entity.get("doc_ids") or [])]
+                    + [str(f["doc_id"]) for f in facts + part_rows if f.get("doc_id")]
+                    + [str(d) for r in relations for d in (r.get("doc_ids") or [])]
+                    + [str(d) for p in part_list for d in (p.get("doc_ids") or [])]))
+
+    def counts(doc_list: list[str], part_list: list[dict[str, Any]]) -> str:
+        n = sum(1 for p in part_list if (facts_by_subject or {}).get(str(p["key"])))
+        return (f"{len(doc_list)} {L['docs']} · {len(facts)} {L['facts_n']} · {len(relations)} {L['relations_n']}"
+                + (f" · {n} {L['parts_n']}" if n else ""))
+
     n_parts = sum(1 for p in parts or [] if (facts_by_subject or {}).get(str(p["key"])))
-    lines = [f"# {title}", ""]
+    docs, narr_docs = page_docs(parts or [], part_facts), page_docs(verified, narr_part_facts)
     path = [str(t) for t in (entity.get("type_path") or [])[1:]]
     meta = [f"{L['type']}: {entity.get('type') or '-'}" + (f" ({' > '.join(path)})" if path else "")]
     if entity.get("aliases"):
         meta.append(f"{L['aliases']}: {', '.join(str(a) for a in entity['aliases'][:8])}")
-    docs = list(dict.fromkeys([str(d) for d in (entity.get("doc_ids") or [])]
-                + [str(f["doc_id"]) for f in facts + part_facts if f.get("doc_id")]
-                + [str(d) for r in relations for d in (r.get("doc_ids") or [])]
-                + [str(d) for p in parts or [] for d in (p.get("doc_ids") or [])]))
-    meta.append(f"{len(docs)} {L['docs']} · {len(facts)} {L['facts_n']} · {len(relations)} {L['relations_n']}"
-                + (f" · {n_parts} {L['parts_n']}" if n_parts else ""))
-    lines += [" · ".join(meta), "", f"## {L['overview']}", "", str(entity.get("description") or "").strip() or "-", ""]
+    overview = ["", f"## {L['overview']}", "", str(entity.get("description") or "").strip() or "-", ""]
+    lines = [f"# {title}", "", " · ".join(meta + [counts(docs, parts or [])])] + overview
+    # 给叙述模型的输入:同页面正文,但去掉取值只是符号的事实(symbol_only_value)
+    narrate_lines = [f"# {title}", "", " · ".join(meta + [counts(narr_docs, verified)])] + overview
     quality_note = _quality_summary(facts + part_facts, L)
     if quality_note:
         lines += [quality_note, ""]
-    narrate_lines = list(lines)          # 给叙述模型的输入:同页面正文,但去掉取值只是符号的事实(symbol_only_value)
+    narr_quality = _quality_summary(facts + narr_part_facts, L)
+    if narr_quality:
+        narrate_lines += [narr_quality, ""]
     lines += part_lines
     narrate_lines += part_narrate
 
     by_concept = comparison_groups(facts)
     concept_keys: list[str] = []
     series_lines: list[str] = []
+    shown_rows: list[dict[str, Any]] = []          # the facts the page body shows, in page order
+    series_ends: list[dict[str, Any]] = []         # the start and end each series line of the summary tells
     if by_concept:
         lines += [f"## {L['facts']}", ""]
         narrate_lines += [f"## {L['facts']}", ""]
@@ -388,7 +492,9 @@ def build_subject_page(entity: dict[str, Any], facts: list[dict[str, Any]], rela
                 line = _series_line(part, L)
                 flagged = sum(flag_status(r) == "abnormal" for r in part)
                 series_lines.append(line + ("," + L["out_of_range"].format(n=flagged) if flagged else ""))
+                series_ends += _series_ends(part)
             shown = rows[:ROWS_PER_CONCEPT]
+            shown_rows += shown
             more = [L["more"].format(n=len(rows) - ROWS_PER_CONCEPT)] if len(rows) > ROWS_PER_CONCEPT else []
             lines += head + [_fact_row(r, rel_paths=rel_paths, L=L) for r in shown] + more + [""]
             # 叙述输入里去掉取值只是符号的事实:摘要模型会把孤立的「-」读成阳性发现(2026-09-29 抽查);页面正文和 specs 照留
@@ -399,7 +505,7 @@ def build_subject_page(entity: dict[str, Any], facts: list[dict[str, Any]], rela
             lines += [L["more"].format(n=len(ordered) - CONCEPTS_PER_PAGE), ""]
             narrate_lines += [L["more"].format(n=len(ordered) - CONCEPTS_PER_PAGE), ""]
 
-    tail_start = len(lines)              # relations, extensions and sources after the facts are the same in both inputs
+    tail_start = len(lines)              # relations and extensions after the facts are the same in both inputs
     ext = {str(p).casefold() for p in (profile.get("extension_predicates") or [])}
     rels = sorted(relations, key=lambda r: -float(r.get("weight") or 0))
     ext_rows = [r for r in rels if str(r.get("predicate") or "").casefold() in ext]
@@ -420,23 +526,42 @@ def build_subject_page(entity: dict[str, Any], facts: list[dict[str, Any]], rela
         if len(other_rows) > RELATIONS_PER_PAGE:
             lines.append(L["more"].format(n=len(other_rows) - RELATIONS_PER_PAGE))
         lines.append("")
-    if docs:
-        lines += [f"## {L['sources']}", ""]
-        for d in sorted(docs, key=lambda d: axis_sort_key(str((documents.get(d) or {}).get("value") or ""))):
+    tail_end = len(lines)
+
+    def sources(doc_list: list[str]) -> list[str]:
+        if not doc_list:
+            return []
+        out = [f"## {L['sources']}", ""]
+        for d in sorted(doc_list, key=lambda d: axis_sort_key(str((documents.get(d) or {}).get("value") or ""))):
             info = documents.get(d) or {}
             axis = str(info.get("value") or "")
-            lines.append(f"- {info.get('rel_path') or d}" + (f" ({axis})" if axis else ""))
-        lines.append("")
+            out.append(f"- {info.get('rel_path') or d}" + (f" ({axis})" if axis else ""))
+        return out + [""]
+
+    lines += sources(docs)
     series_lines.sort(key=lambda line: (0 if L["out_of_range"].split("{")[0] in line else 1))    # 越界的序列先说
     summary_bits = [str(entity.get("description") or "").strip().split("\n")[0][:300], quality_note] + series_lines[:6]
     summary = "\n".join(b for b in summary_bits if b)
-    point_ids = list(dict.fromkeys(list(mention_points.get(key) or []) + [p for f in facts + part_facts for p in (f.get("point_ids") or [])]))[:POINT_IDS_PER_PAGE]
+    listed = ext_rows[:RELATIONS_PER_PAGE] + other_rows[:RELATIONS_PER_PAGE]
+    relation_points = [[p for u in (r.get("unit_ids") or []) for p in (unit_points or {}).get(str(u), [])] for r in listed]
+    # what the page shows, the summary's series ends first: Codex's review of the first C14 version found two series
+    # ends that lost their sources on the page
+    point_ids = page_point_ids(list({id(r): r for r in series_ends + shown_rows + part_facts}.values()),
+                               list(mention_points.get(key) or []), facts + part_facts,
+                               relation_points=relation_points)
     return {
         "id": page_id("subject", key), "kind": "subject", "title": title, "summary": summary, "text": "\n".join(lines).strip() + "\n",
         "quality_note": quality_note,
-        "narrate_text": "\n".join(narrate_lines + [line for line in lines[tail_start:] if "needs_review" not in line]).strip() + "\n",     # 只给 narrate_pages 用,不落盘
+        # 只给 narrate_pages 用,不落盘; a relation whose types are unverified (R1: walked, labelled type_unverified) is
+        # left out of the narrated prose as before, when it counted as needs_review
+        "narrate_text": "\n".join(narrate_lines + [line for line in lines[tail_start:tail_end]
+                                                  if "needs_review" not in line and "type_unverified" not in line]
+                                  + sources(narr_docs)).strip() + "\n",
         "path": f"subjects/{_slug(title)}--{_path_tag(key)}.md", "entity_keys": [key], "concept_keys": concept_keys, "doc_ids": docs,
-        "point_ids": point_ids, "spec_ids": [str(f.get("id")) for f in facts + part_facts if f.get("id")][:200],
+        # point_order: its sources lead with what the page shows (page_point_ids), so a reader takes them from the front;
+        # a page compiled before has none, and its mentions come first
+        "point_ids": point_ids, "point_order": "shown_first",
+        "spec_ids": [str(f.get("id")) for f in facts + part_facts if f.get("id")][:200],
         "facts": len(facts), "relations": len(relations), "series": series_lines, "parts": n_parts, "part_facts": len(part_facts),
     }
 
@@ -600,8 +725,10 @@ is rewritten)."""
         rels_by_key[str(r.get("source_key"))].append(r)
         rels_by_key[str(r.get("target_key"))].append(r)
     units_by_doc: dict[str, list[Any]] = defaultdict(list)
+    unit_points: dict[str, list[str]] = {}
     for u in units:
         units_by_doc[str(u.doc_id)].append(u)
+        unit_points[str(u.unit_id)] = [str(p) for p in (getattr(u, "point_ids", None) or [])]
     for rows in units_by_doc.values():
         rows.sort(key=lambda u: int(getattr(u, "order", 0) or 0))
     for doc in units_by_doc:
@@ -613,12 +740,14 @@ is rewritten)."""
     subjects = select_subjects(entities, facts_by_subject, profile)
     paged = {str(e["key"]) for e in subjects}
     by_key = {str(e["key"]): e for e in entities}
-    parts_of = parts_index(relations, entities)
+    unverified_parts: set[tuple[str, str]] = set()
+    parts_of = parts_index(relations, entities, unverified=unverified_parts)
     for e in subjects:
-        parts = [by_key[k] for k in parts_of.get(str(e["key"]), []) if k in by_key]
+        parts = [{**by_key[k], "_unverified": (str(e["key"]), k) in unverified_parts}
+                 for k in parts_of.get(str(e["key"]), []) if k in by_key]
         pages.append(build_subject_page(e, facts_by_subject.get(e["key"], []), rels_by_key.get(e["key"], []), L=L,
                                         documents=documents, mention_points=mention_points, profile=profile, entity_titles=entity_titles,
-                                        parts=parts, facts_by_subject=facts_by_subject, paged=paged))
+                                        parts=parts, facts_by_subject=facts_by_subject, paged=paged, unit_points=unit_points))
     if stage:
         stage(f"Compiling view pages · {STAGE_PARTS['timelines']}")
     series = series_of(facts)

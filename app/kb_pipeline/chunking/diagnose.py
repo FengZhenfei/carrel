@@ -159,13 +159,24 @@ def chunk_diagnostics(
         "partial": ("table_review_partial", "tables were partly verified; unverified source text retained"),
         "verification_incomplete": ("table_review_unconfirmed", "table review results could not be verified; source text retained"),
     }
+    alignment = ("table_source_alignment", "tables retain source text whose cell alignment needs review")
     for block in evidence_blocks:
         review = block.metadata.get("table_review") or {}
         if review.get("status") in {"unverified", "partial"}:
             review_reasons["partial" if review["status"] == "partial" else review.get("reason", "unknown")] += 1
     stats["table_reviews_unverified"] = sum(review_reasons.values())
+    notes: dict[tuple[str, str], int] = {}
     for reason, count in sorted(review_reasons.items()):
-        key, message = review_labels.get(reason, ("table_source_alignment", "tables retain source text whose cell alignment needs review"))
+        label = review_labels.get(reason, alignment)
+        notes[label] = notes.get(label, 0) + count
+    # Text a continuation page prints and its table lacks is kept after the table with no cell established for it
+    # (table_repair.supplement_table_continuations), whatever the review of the table's own page said. A table that
+    # is counted above already is not counted twice.
+    continued = sum(1 for block in evidence_blocks if block.metadata.get("table_continuation_text")
+                    and (block.metadata.get("table_review") or {}).get("status") not in {"unverified", "partial"})
+    if continued:
+        notes[alignment] = notes.get(alignment, 0) + continued
+    for (key, message), count in notes.items():
         flag(key, f"{count} {message}", count)
     truncated = sum(bool(b.metadata.get("vlm_truncated")) for b in evidence_blocks)
     stats["visual_outputs_truncated"] = truncated
@@ -199,6 +210,15 @@ def chunk_diagnostics(
     stats["outputs_omitted"] = omitted
     if omitted:
         flag("outputs_omitted", f"{omitted} saved outputs were left out: unsupported type or unreadable image", omitted)
+    # Pictures inside the document that could not be read: the recogniser named a file that did not come with its
+    # result (mineru_pdf.unread_picture: a block of its own after the document's blocks), or the file cannot be
+    # decoded (a vector drawing, damaged bytes). One per place a picture stands in the document. A caption or text
+    # of such a picture is in the index; the picture is not, and these blocks yield no chunk, so nothing else says
+    # that it was there.
+    unreadable = sum(b.metadata.get("vlm_skip_reason") in {"missing_image", "unreadable_image"} for b in evidence_blocks)
+    stats["images_unreadable"] = unreadable
+    if unreadable:
+        flag("images_unreadable", f"{unreadable} embedded images could not be read", unreadable)
     return {"ok": not reasons, "reasons": reasons, "stats": stats}
 
 

@@ -99,23 +99,43 @@ class LightVectors:
         dims = json.loads(self._entry(name)[1])
         return {r["id"]: (r["payload"], r["vector"] if list(dims) == ["vector"] else {k: r[k] for k in dims}) for r in rows}
 
-    def search(self, name, vector, limit, *, using=None, predicate=None):
-        if name not in self.names() or limit <= 0:
-            return []
+    def _query_column(self, name, vector, using):
         table = self.table(name)
         column = using or "vector"
         if column not in table.schema.names:
             raise ValueError("unknown graph vector name")
         if len(vector) != table.schema.field(column).type.list_size:
             raise ValueError("graph query vector dimension mismatch")
-        # Source-time and quality predicates apply before top-k, including on
-        # sparse historical slices. Exact search avoids ANN recall loss.
-        ids = [r["id"] for r in self.rows(name) if predicate is None or predicate(r["payload"])]
-        if not ids:
-            return []
+        return table, column
+
+    @staticmethod
+    def _nearest(table, column, vector, limit, ids):
+        # Exact search avoids ANN recall loss.
         rows = (table.search(vector, vector_column_name=column).distance_type("cosine").bypass_vector_index()
                 .where(one_of("id", ids), prefilter=True).limit(limit).select(["id", "payload", "_distance"]).to_list())
         return [dict(json.loads(r["payload"]), _point_id=r["id"], _score=1 - float(r["_distance"])) for r in rows]
+
+    def search(self, name, vector, limit, *, using=None, predicate=None):
+        if name not in self.names() or limit <= 0:
+            return []
+        table, column = self._query_column(name, vector, using)
+        # Source-time and quality predicates apply before top-k, including on
+        # sparse historical slices.
+        ids = [r["id"] for r in self.rows(name) if predicate is None or predicate(r["payload"])]
+        if not ids:
+            return []
+        return self._nearest(table, column, vector, limit, ids)
+
+    def search_among(self, name, vector, limit, ids, *, using=None):
+        """search() over candidates the caller has already chosen from payloads it holds (the lexical route): the
+        table's payloads are not read again, and the vectors are compared in Lance, not fetched."""
+        if name not in self.names() or limit <= 0:
+            return []
+        table, column = self._query_column(name, vector, using)
+        ids = list(ids)
+        if not ids:
+            return []
+        return self._nearest(table, column, vector, limit, ids)
 
     def count(self, name):
         return self.table(name).count_rows()

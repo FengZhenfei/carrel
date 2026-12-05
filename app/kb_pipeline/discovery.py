@@ -532,15 +532,25 @@ def touch_seen(con: sqlite3.Connection, src: KBSource) -> None:
     )
 
 
-def get_config(con: sqlite3.Connection, kb_id: str) -> dict[str, Any]:
+def get_config(con: sqlite3.Connection, kb_id: str, *, strict: bool = False) -> dict[str, Any]:
+    """The KB's configuration; KeyError(kb_id) when the registry has no row for it. A configuration that cannot be
+    decoded, or is not a JSON object, reads as empty -- unless strict, when it raises ValueError: the graph build's
+    checks must not take a damaged row for "everything off" (C6). A strict read decodes the stored text as it is: an
+    empty string is not the empty object every write stores, so it cannot be decoded either."""
     row = con.execute("SELECT config_json FROM kb_sources WHERE kb_id=?", (kb_id,)).fetchone()
     if row is None:
         raise KeyError(kb_id)
     try:
-        data = json.loads(row["config_json"] or "{}")
-    except Exception:
+        data = json.loads(row["config_json"] if strict else row["config_json"] or "{}")
+    except Exception as exc:
+        if strict:
+            raise ValueError(f"the configuration of {kb_id} cannot be decoded") from exc
         data = {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"the configuration of {kb_id} is not an object")
+        return {}
+    return data
 
 
 def set_config(con: sqlite3.Connection, kb_id: str, updates: dict[str, Any]) -> dict[str, Any]:

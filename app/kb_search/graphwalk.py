@@ -23,6 +23,7 @@ import time
 from typing import Any, Iterable
 
 from kb_pipeline.config import Settings
+from kb_pipeline.graph.quality import violation_weight
 from kb_pipeline.models import KBSource
 
 from .text import place, position
@@ -32,7 +33,8 @@ ENTITY_FIELDS = ("id", "title", "type", "upper", "type_path", "kind", "scope", "
 ENTITY_RETURN = ", ".join(f"e.{k} AS {k}" for k in ENTITY_FIELDS)
 # 关系的时间与状态字段(建图时写在 RELATED_TO 边上),每条邻居关系原样带回、再按口径算 status
 RELATION_TIME_FIELDS = ("valid_from", "valid_until", "observed_first", "observed_last", "observed_at", "period_text", "time_source", "time_basis", "superseded_by", "superseded_on", "doc_status",
-                        "lapses", "polarity", "target_polarity", "modality", "conditions_json", "quality_state", "traversable")
+                        "lapses", "polarity", "target_polarity", "modality", "conditions_json", "quality_state", "traversable",
+                        "human_verified", "human_verified_unchecked")
 EVIDENCE_PER_RELATION = 3
 EVIDENCE_PER_FACT = 3
 # Every relation carries an excerpt of the original text: only the few sentences of the evidence that name the far
@@ -77,7 +79,8 @@ _FACT_BASIC = ("id", "subject", "property", "symbol", "concept", "concept_key", 
                "valid_from", "valid_until", "series_key", "series_index", "conflict_group", "section", "doc_id",
                "observed", "superseded_by", "superseded_on", "doc_status", "source_kind", "lapses",
                "fact_kind", "time_basis", "observed_at", "period_text", "time_source", "subject_origin", "quality_state", "flag_status", "extraction_evidence",
-               "source_locator", "evidence_precision", "evidence_unit_ids", "subject_origin", "value_json")
+               "source_locator", "evidence_precision", "evidence_unit_ids", "subject_origin", "value_json", "human_verified",
+               "human_verified_unchecked")
 SERIES_MEMBERS_MAX = 40             # 一条序列最多带几档(体检指标一年一档,几十档已经很长)
 PAGE_KINDS = ("subject", "timeline", "source", "index")
 PAGE_SCROLL = 256
@@ -157,7 +160,8 @@ def resolve_entity(session: Any, kb_id: str, gv: str, *, entity_id: str | None, 
     return [_entity_row(r) for r in rows]
 
 
-def dense_candidates(settings: Settings, source: KBSource, name: str, *, limit: int = CANDIDATE_LIMIT, q: Any = None) -> list[dict[str, Any]]:
+def dense_candidates(settings: Settings, source: KBSource, name: str, *, limit: int = CANDIDATE_LIMIT, q: Any = None,
+                     version: str | None = None) -> list[dict[str, Any]]:
     """When the name has no exact match, take the few most similar entities from the entity collection
     by vector for the caller to choose from (with ids, so the next query can go by id directly)."""
     from kb_pipeline.graph.recall import _query_points, seed_filter
@@ -168,7 +172,9 @@ def dense_candidates(settings: Settings, source: KBSource, name: str, *, limit: 
     vector = embed_question(settings, name, timeout=10.0)
     if q is None:
         q = qdrant_client(settings.qdrant_url, settings.qdrant_api_key)
-    rows = _query_points(q, graph_collection_alias(source.collection, "entity"), vector, int(limit), seed_filter())
+    from kb_pipeline.vector.qdrant import graph_collection_name
+    collection = graph_collection_name(source.collection, "entity", version) if version else graph_collection_alias(source.collection, "entity")
+    rows = _query_points(q, collection, vector, int(limit), seed_filter())
     return [{"id": r.get("gr_id"), "title": r.get("title"), "type": r.get("type"), "upper": r.get("upper"), "kind": r.get("kind"),
              "scope": r.get("scope"), "description": str(r.get("description") or "")[:200],
              "score": round(float(r.get("_score") or 0.0), 4)} for r in rows]
@@ -477,8 +483,10 @@ def backfill_evidence(q: Any, collection: str, rows: list[dict[str, Any]], *, an
 
 def neighbors(settings: Settings, source: KBSource, *, entity: str | None, entity_id: str | None, limit: int = 20,
               types: list[str] | None = None, direction: str = "both", history: bool = False, as_of: str | None = None,
-              q: Any = None, expected_graph_version: str | None = None, driver: Any = None, timeout: float | None = None, native: Any = None, store: Any = None) -> dict[str, Any]:
+              q: Any = None, expected_graph_version: str | None = None, driver: Any = None, timeout: float | None = None, native: Any = None, store: Any = None,
+              read_version: str | None = None) -> dict[str, Any]:
     """q / driver:服务共用的 Qdrant 客户端与 Neo4j driver;不传 driver 就现建、用完关掉。
+    read_version:读这个保留着的版本(候选),不读现行版本。
     history / as_of:时间口径(见 time_scope);各类关系的条数、总数、实体名下的事实数都按同一口径数,
     time.hidden 是同样条件下被口径筛掉的关系条数。
     timeout:各条 Neo4j 查询的事务超时(秒),查现行版本号的那一条点查除外。"""
@@ -488,13 +496,13 @@ def neighbors(settings: Settings, source: KBSource, *, entity: str | None, entit
     direction = direction if direction in ("both", "out", "in") else "both"
     scope = time_scope(history=history, as_of=as_of)
     from . import docstatus
-    if scope["mode"] == "current" and docstatus.graph_refresh_pending(settings, source):
+    if scope["mode"] == "current" and docstatus.graph_refresh_pending(settings, source, read_version):
         raise ValueError("graph_refresh_pending: source validity changed; current graph answers are temporarily unavailable")
     own_driver = driver is None and native is None
     if own_driver:
         driver = neo4j_driver(settings)
     try:
-        gv = native.version if native is not None else active_neo4j_graph_version(driver, source.kb_id)
+        gv = native.version if native is not None else (read_version or active_neo4j_graph_version(driver, source.kb_id))
         if expected_graph_version is not None and gv != expected_graph_version:
             from .library import StaleReference
             raise StaleReference("graph_version_changed: repeat the original lookup for a current graph reference")
@@ -505,7 +513,7 @@ def neighbors(settings: Settings, source: KBSource, *, entity: str | None, entit
                 session = TimedSession(session, timeout)
             matches = resolve_entity(session, source.kb_id, gv, entity_id=entity_id, name=entity)
             if not matches:
-                cands = native.dense_candidates(entity) if native is not None else dense_candidates(settings, source, entity or "", q=q) if entity else []
+                cands = native.dense_candidates(entity) if native is not None else dense_candidates(settings, source, entity or "", q=q, version=read_version) if entity else []
                 return {"kb_id": source.kb_id, "graph_version": gv, "found": False, "entity": None, "matches": [], "candidates": cands,
                         "neighbors": [], "note": "no entity with that title or alias; pick one of the candidates by id"}
             if len(matches) > 1:
@@ -657,7 +665,7 @@ def neighborhoods(settings: Settings, sources: dict[str, KBSource], graph_versio
                 from . import docstatus
                 if scope["mode"] == "current":
                     graph_versions = {kb: gv for kb, gv in graph_versions.items()
-                                      if not docstatus.graph_refresh_pending(settings, sources[kb])}
+                                      if not docstatus.graph_refresh_pending(settings, sources[kb], gv)}
                 chunk_uids = [graph_uid(kb, graph_versions[kb], "QdrantChunkSnapshot", point)
                               for kb, point in hit_points if kb in graph_versions]
                 if chunk_uids:
@@ -692,7 +700,7 @@ def neighborhoods(settings: Settings, sources: dict[str, KBSource], graph_versio
             facts: dict[tuple[str, str], int] = {}
             for kb in graph_versions:
                 from . import docstatus
-                if hit_points is None and scope["mode"] == "current" and docstatus.graph_refresh_pending(settings, sources[kb]):
+                if hit_points is None and scope["mode"] == "current" and docstatus.graph_refresh_pending(settings, sources[kb], graph_versions[kb]):
                     continue
                 ids = [s["id"] for s in subjects if s["kb_id"] == kb and not s.get("ambiguous")]
                 if not ids:
@@ -703,13 +711,17 @@ def neighborhoods(settings: Settings, sources: dict[str, KBSource], graph_versio
                         MATCH (e:Entity {{kb_id: $kb, graph_version: $gv, id: eid}})-[r:RELATED_TO]-(n:Entity)
                         WHERE coalesce(r.boilerplate, false) = false AND coalesce(n.reference, false) = false
                           AND coalesce(r.traversable, false) = true
+                          AND ($vf > 0 OR coalesce(r.type_violation, false) = false)
                           AND {in_effect("r", observed="observed_first", scope=scope)}
-                        WITH eid, r, n, (startNode(r).id = eid) AS outgoing
-                        ORDER BY coalesce(r.weight, 0) DESC, coalesce(n.pagerank, 0) DESC, r.id, n.id
+                        WITH eid, r, n, (startNode(r).id = eid) AS outgoing,
+                             coalesce(r.weight, 0) * (CASE WHEN coalesce(r.type_violation, false) THEN $vf ELSE 1.0 END) AS w
+                        ORDER BY w DESC, coalesce(n.pagerank, 0) DESC, r.id, n.id
                         RETURN eid, count(r) AS total, collect(r.type) AS kinds,
-                               collect({{relation_id: r.id, type: r.type, outgoing: outgoing, directed: coalesce(r.directed, false), weight: r.weight,
+                               collect({{relation_id: r.id, type: r.type, outgoing: outgoing, directed: coalesce(r.directed, false), weight: w,
+                                        type_violation: coalesce(r.type_violation, false),
                                         other_id: n.id, other_title: n.title, other_type: n.type, other_degree: n.degree}})[0..$k] AS top
-                        """, ids=ids, kb=kb, gv=graph_versions[kb], k=int(per_entity) * NEIGHBORHOOD_SCAN, day=scope["day"]).data():
+                        """, ids=ids, kb=kb, gv=graph_versions[kb], k=int(per_entity) * NEIGHBORHOOD_SCAN, day=scope["day"],
+                        vf=violation_weight()).data():
                     rel_rows[(kb, str(r.get("eid")))] = r
                 for r in session.run(
                         "UNWIND $ids AS eid MATCH (e:Entity {kb_id: $kb, graph_version: $gv, id: eid}) "
@@ -758,7 +770,7 @@ ENTITY_KINDS = ("instance", "class", "all")
 
 def list_entities(settings: Settings, source: KBSource, *, types: list[str] | None = None, uppers: list[str] | None = None,
                   kind: str = "all", name: str | None = None, limit: int = 50, offset: int = 0, driver: Any = None,
-                  timeout: float | None = None, native: Any = None) -> dict[str, Any]:
+                  timeout: float | None = None, native: Any = None, read_version: str | None = None) -> dict[str, Any]:
     """按类型 / 上层类 / 类与实例 / 名字列出现行图版本里的实体,带总数与翻页,按 pagerank 降序(「全部 / 所有」类问题用)。
     第一页(offset=0)另带各类型的实体数(含其中几个是类别名),调用方据此看这个库有哪些类型、各有多少。
     每个实体带提到它最多的几份文档(docs)和文档总数(doc_count),清单里的条目可以直接引用。
@@ -783,7 +795,7 @@ def list_entities(settings: Settings, source: KBSource, *, types: list[str] | No
     if own_driver:
         driver = neo4j_driver(settings)
     try:
-        gv = native.version if native is not None else active_neo4j_graph_version(driver, source.kb_id)
+        gv = native.version if native is not None else (read_version or active_neo4j_graph_version(driver, source.kb_id))
         if not gv:
             raise KeyError(f"{source.kb_id} has no active graph")
         params = {"kb": source.kb_id, "gv": gv, "types": filters["types"], "uppers": filters["uppers"], "kind": kind,
@@ -862,7 +874,7 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
                prop: str | None = None, match: str = "auto", doc_id: str | None = None, conflict_only: bool = False,
                history: bool = False, as_of: str | None = None,
                limit: int = 50, offset: int = 0, fields: tuple[str, ...] | None = None, q: Any = None, expected_graph_version: str | None = None, content_version: str | None = None, driver: Any = None,
-               timeout: float | None = None, native: Any = None, store: Any = None) -> dict[str, Any]:
+               timeout: float | None = None, native: Any = None, store: Any = None, read_version: str | None = None) -> dict[str, Any]:
     """按主体 / 属性 / 文档列出现行图版本里的限定事实,带总数与翻页(「某主体的全部参数」「某属性在各主体上的值」
     「这份文档里登记了哪些事实」「哪些值在不同文档里对不上」用)。
     主体按 id 或名字(标题 / 别名)找,沿 HAS_SPEC 边取它名下的事实;同名多个时返回候选,由调用方选定 ID。
@@ -878,7 +890,7 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
     from kb_pipeline.graph.neo4j_import import active_neo4j_graph_version, neo4j_driver
     from kb_pipeline.graph.recall import TimedSession, spec_result_row
     from kb_pipeline.graph.vectors import point_id_for
-    from kb_pipeline.vector.qdrant import graph_collection_alias
+    from kb_pipeline.vector.qdrant import graph_collection_alias, graph_collection_name
 
     from .evidence import numbered, spec_rows
 
@@ -888,7 +900,7 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
     match = match if match in ("auto", "exact", "contains") else "auto"
     tscope = time_scope(history=history, as_of=as_of)
     from . import docstatus
-    if tscope["mode"] == "current" and docstatus.graph_refresh_pending(settings, source):
+    if tscope["mode"] == "current" and docstatus.graph_refresh_pending(settings, source, read_version):
         raise ValueError("graph_refresh_pending: source validity changed; current graph answers are temporarily unavailable")
     effect = in_effect("f", observed="observed", scope=tscope)
     base = {"kb_id": source.kb_id, "kb_name": kb_name(source)}
@@ -896,7 +908,7 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
     if own_driver:
         driver = neo4j_driver(settings)
     try:
-        gv = native.version if native is not None else active_neo4j_graph_version(driver, source.kb_id)
+        gv = native.version if native is not None else (read_version or active_neo4j_graph_version(driver, source.kb_id))
         if expected_graph_version is not None and gv != expected_graph_version:
             from .library import StaleReference
             raise StaleReference("graph_version_changed: repeat the original lookup for a current graph reference")
@@ -916,7 +928,7 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
             if subject or subject_id:
                 matches = resolve_entity(session, source.kb_id, gv, entity_id=subject_id, name=subject)
                 if not matches:
-                    cands = native.dense_candidates(subject) if native is not None else dense_candidates(settings, source, subject or "", q=q) if subject else []
+                    cands = native.dense_candidates(subject) if native is not None else dense_candidates(settings, source, subject or "", q=q, version=read_version) if subject else []
                     return {**base, "found": False, "subject": None, "matches": [], "candidates": cands, "total": 0, "count": 0, "facts": [],
                             "note": "no entity with that title or alias; pick one of the candidates by id"}
                 if len(matches) > 1:
@@ -998,7 +1010,9 @@ def list_facts(settings: Settings, source: KBSource, *, subject: str | None = No
                     native.collection("spec"), ids).items() if pid in by_point}
             else:
                 for start in range(0, len(ids), 256):
-                    for rec in q.retrieve(collection_name=graph_collection_alias(source.collection, "spec"), ids=ids[start:start + 256],
+                    spec_collection = (graph_collection_name(source.collection, "spec", read_version) if read_version
+                                       else graph_collection_alias(source.collection, "spec"))
+                    for rec in q.retrieve(collection_name=spec_collection, ids=ids[start:start + 256],
                                           with_payload=True, with_vectors=False):
                         pl = dict(rec.payload or {})
                         if str(pl.get("graph_version") or gv) == gv and str(rec.id) in by_point:

@@ -105,7 +105,9 @@ def test_negation_scope_and_serialized_conditions_are_distinct():
     b={"target_polarity":"negated","predicate":"recommends"}
     assert relation_qualifier(a)!=relation_qualifier(b)
     assert relation_semantics({"conditions_json":'{"mode":"safe"}'})["conditions"]=={"mode":"safe"}
-    assert not traversable_relation({"type_violation":True})
+    # R1: a type violation alone is a soft mark: walked, not needs_review; conditions and review marks still cut
+    assert traversable_relation({"type_violation":True}) and relation_quality({"type_violation":True})=="extracted"
+    assert not traversable_relation({"type_violation":True, "conditions_json":'{"mode":"safe"}'})
     assert relation_quality({"quality_state":"needs_review"})=="needs_review"
 
 

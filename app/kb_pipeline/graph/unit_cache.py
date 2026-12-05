@@ -10,7 +10,7 @@ from .. import db
 
 def fingerprints(base, units, deterministic_ids, tables):
     from .deterministic import VERSION
-    from .tables import VERSION as TABLE_VERSION
+    from .tables import ROWS_VERSION, VERSION as TABLE_VERSION
 
     result = {}
     ambiguous = tables.ambiguous_names()
@@ -20,7 +20,7 @@ def fingerprints(base, units, deterministic_ids, tables):
         elif tables.wants(unit):
             profiles = {key: tables.profiles.get(key) for key, _ in tables.unit_tables.get(unit.unit_id, [])}
             names = {tables._name(profile, values)[0].casefold() for profile, values in tables._rows(unit)[0]}
-            material = [base, "table-identity-v1", TABLE_VERSION, profiles, sorted(names & ambiguous)]
+            material = [base, "table-identity-v1", TABLE_VERSION, ROWS_VERSION, profiles, sorted(names & ambiguous)]
         else:
             material = [base]
         if getattr(unit, "time_contexts", None):
@@ -45,10 +45,19 @@ def load(con, kb_id, keys, *, facts=False):
 
 
 def valid_ids(rows, *, facts=False):
+    """The units whose stored row counts as done. A row known to be incomplete does not (zero tolerance,
+    2026-11-26): an extraction still cut off after the doubled budget (stats truncated) or facts still cut off
+    after the split into halves (stats partial). The model client never caches a cut-off reply, so the next
+    attempt really asks the model again instead of reusing the incomplete result."""
+    def stat(row, key):
+        try:
+            return int((row.get("stats") or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            return 1                      # an unreadable mark is not proof of completeness
     if facts:
-        return set(rows)
-    return {uid for uid, row in rows.items() if row.get("entities") or row.get("relations")
-            or not int(row.get("stats", {}).get("malformed", 0))}
+        return {uid for uid, row in rows.items() if not stat(row, "partial")}
+    return {uid for uid, row in rows.items() if not stat(row, "truncated")
+            and (row.get("entities") or row.get("relations") or not stat(row, "malformed"))}
 
 
 def migrate_legacy(con, source, config_fingerprint, keys, *, facts=False):

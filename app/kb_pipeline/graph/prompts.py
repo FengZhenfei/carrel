@@ -225,6 +225,11 @@ CONTINUE_PROMPT = (
     "entities that match any of the previously extracted types. Do NOT re-output entities and relationships "
     "that were correctly and fully extracted; add the missing ones below using the same format:\n"
 )
+# A follow-up extraction of boilerplate must count earlier records towards the same output limit.
+CONTINUE_BUDGET_NOTE = (
+    "This text unit is boilerplate: together with your earlier responses, output at most {max_records} records in "
+    "total and at most {max_entities} entity records. If those limits are reached, output only <|COMPLETE|>.\n"
+)
 LOOP_PROMPT = (
     "It appears some entities and relationships may have still been missed. Answer Y if there are "
     "still entities or relationships that need to be added, or N if there are none. Please answer "
@@ -285,8 +290,8 @@ Rules:
 - Do not invent or compute values; skip rows without a value; at most {max_facts} facts.
 """
 
-# ── 叙述句里的状态事实(按日期组织的资料:周报、纪要、记录;方案第 7 条)。只对画像轴是 date 的库开,控制成本 ──
-NARRATIVE_FACTS_PROMPT = """You extract factual observations, continuing states and reference statements from narrative text in a dated document (a report, a set of minutes, a record or a log).
+# Extract narrative observations independently of the knowledge base's time axis.
+NARRATIVE_FACTS_PROMPT = """You extract factual observations, continuing states and reference statements from narrative text in a document (a report, paper, article, manual, set of minutes, record or log), with or without a date of its own.
 Document: {document}
 Document date, if known: {document_date}
 Section: {section}
@@ -310,6 +315,7 @@ Rules:
 - "fact_kind": "state" for a continuing assignment/status/configuration explicitly in force; "observation" for measurements, events or experiment results; "reference" for specifications, examples or general statistics. Do not interpret a new observation as replacing an old one.
 - "property" is what the state is about, in a short phrase in the text's own wording (owner, status, progress, due date, decision, budget, blood pressure ...). Use the same phrase for the same kind of state, so that states at different dates can be compared.
 - "value" is the state itself, copied from the text (a person's name, a status word, a percentage, a date, a number); put a separate unit in "unit"; leave fields you do not have as "".
+- A fact needs no date: record a stated fact even when neither the text nor the document gives a time for it, and leave the time fields "". Version, revision, release and model numbers (v2.1, Rev 3, 2024.10, Model 2025) are not dates: never put them in observed_at, valid_from or valid_until.
 - Use ISO dates (YYYY-MM-DD, YYYY-MM or YYYY). "observed_at" is the observation/event date, or the END of a completed reporting/experiment window; a dated population statistic may also have an observed_at. "valid_from" / "valid_until" are only for explicitly effective states, not reporting windows. "period_text" copies the supporting time expression. If an applicable TIME CONTEXT is supplied below, use its time_source_id and time_source_quote; otherwise use local time evidence. Never substitute publication date for missing fact time. Resolve relative/year-less expressions from the stated context anchor, otherwise the document date; keep unresolved expressions in period_text.
 - "flag": a marker the text attaches to the state (delayed, at risk, abnormal, ↑, ↓) copied as written; otherwise "".
 - For explicitly annual/monthly aggregates, use the end of the stated reporting window. Distinguish fiscal years from calendar years: a fiscal year uses its supported calendar-context mapping, not December 31. If a fiscal period cannot be resolved, keep period_text and leave dates empty. Calendar-year/month aggregates use their calendar end. An ordinary event dated only to a year/month keeps that precision; do not turn it into an aggregate.

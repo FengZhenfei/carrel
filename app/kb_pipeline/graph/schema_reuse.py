@@ -27,7 +27,8 @@ def supported_definitions(graph: dict[str, Any], model: dict[str, Any], live_uni
     for row in graph.get("relations", []):
         p = predicates.get(str(row.get("predicate")))
         a, b = entities.get(str(row.get("source_key"))), entities.get(str(row.get("target_key")))
-        if not p or not a or not b or not live(row) or relation_quality(row) == "needs_review":
+        # a type-violating edge is no support for its endpoints (R1 made it walkable, not evidence for widening)
+        if not p or not a or not b or not live(row) or relation_quality(row) == "needs_review" or row.get("type_violation"):
             continue
         if str(a.get("type")) not in types or str(b.get("type")) not in types:
             continue
@@ -50,6 +51,9 @@ def reuse_supported_model(model: dict[str, Any], prior: dict[str, Any] | None, *
     old_preds = {p["name"]: p for p in old.get("predicates", [])}
     wanted = set(support.get("types") or []) & old_types.keys()
     preds = set(support.get("predicates") or []) & old_preds.keys()
+    # A hard endpoint constraint is a decision people made: a new version keeps it as it was, with the types its
+    # ends name, whether or not the documents still support it
+    preds |= {name for name, p in old_preds.items() if p.get("hard")}
     # A retained constraint may name a parent category, including a custom one.
     for name in preds:
         for end in ("source_parents", "target_parents"):
@@ -77,14 +81,13 @@ def reuse_supported_model(model: dict[str, Any], prior: dict[str, Any] | None, *
             continue
         kept.append(dict(t))
     names = {t["name"] for t in kept}
-    for t in kept:
-        if t.get("is_a") in proposed_types and t["is_a"] not in names:
-            t["is_a"] = "entity"
     kept_preds = [dict(p) for p in old.get("predicates", []) if p["name"] in preds]
     guard["kept_predicates"] = [p["name"] for p in kept_preds]
     combined_schema = ExtractionSchema.from_model({**model, "types": kept})
     for predicate in kept_preds:
         name = predicate["name"]
+        if predicate.get("hard"):
+            continue                      # its ends are widened by people, not by evidence
         proposal = proposed_preds.get(name) or {}
         # Replacing a direction, cardinality or meaning is a governance action.
         # An additive extension needs an actual quote and typed named endpoints,
@@ -126,10 +129,7 @@ def reuse_supported_model(model: dict[str, Any], prior: dict[str, Any] | None, *
     core = [p for p in model.get("predicates", []) if p.get("core") and p["name"] not in preds]
     kept_preds.extend(core)
     for p in model.get("predicates", []):
-        if p["name"] in {x["name"] for x in kept_preds}:
-            continue
-        ends = set(p.get("source_parents", [])) | set(p.get("target_parents", []))
-        if not ((ends & proposed_types.keys()) - names):
+        if p["name"] not in {x["name"] for x in kept_preds}:
             kept_preds.append(dict(p))
     result, _ = normalize_model({**model, "types": kept, "predicates": kept_preds})
     return result, guard

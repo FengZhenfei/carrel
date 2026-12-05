@@ -12,7 +12,7 @@ import yaml
 from kb_pipeline import db
 from kb_pipeline.graph.build import extraction_schema_for, graph_paths
 from kb_pipeline.graph.corrections import MAX_BYTES, corrections_path, parse_corrections
-from kb_pipeline.graph.governance import prepare_record
+from kb_pipeline.graph.governance import named_by, prepare_record
 from kb_pipeline.graph.units import read_units
 
 
@@ -74,8 +74,12 @@ def corrections(settings, kb_id, *, payload=None, commit=False, revoke=None):
         if payload is None:
             latest = db.latest_successful_graph_build(con, source_key)
             manifest = json.loads(latest["manifest_json"] or "{}") if latest is not None else {}
+            # The outcome is what the published graph shows for each record (applied / not_effective / unmatched /
+            # ...), and the effect says what the record named and what that object is now
             return {"identity": corr.get("identity", ""), "revision": revision,
-                    "records": corr.get("records") or [], "last_build_outcomes": manifest.get("correction_records") or {}}
+                    "records": corr.get("records") or [], "last_build_outcomes": manifest.get("correction_records") or {},
+                    "last_build_effects": manifest.get("correction_effects") or {},
+                    "last_build_version": str(latest["graph_version"]) if latest is not None else ""}
         if payload.get("library_identity") != corr.get("identity") or not corr.get("identity"):
             raise ValueError("library identity changed")
         request = {k: v for k, v in payload.items() if k not in {"revision", "library_identity"}}
@@ -85,6 +89,10 @@ def corrections(settings, kb_id, *, payload=None, commit=False, revoke=None):
             if existing.get("request_sha") != request_sha:
                 raise ValueError("correction id already has different content")
             return {"record": existing, "revision": revision, "duplicate": True}
+        if not revoke:
+            from kb_pipeline.graph.candidates import candidate_ids
+            if str(payload.get("id")) in candidate_ids(settings, source):
+                raise ValueError("correction id is used by a candidate")
         if payload.get("revision") != revision:
             raise ValueError("corrections changed; read and preview again")
         if revoke:
@@ -101,12 +109,42 @@ def corrections(settings, kb_id, *, payload=None, commit=False, revoke=None):
             record = prepare_record(request, graph, corr, graph_version=version, schema=schema, units=units)
             record["request_sha"] = request_sha
             if not commit:
-                return {"record": record, "revision": revision, "status": "ready", "applies_on": "next_graph_build"}
+                return {"record": record, "revision": revision, "status": "ready", "applies_on": "next_graph_build",
+                        "named": named_by(record, graph)}
             doc.setdefault("records", []).append(record)
         if _read(path, kb_id)[2] != revision:
             raise ValueError("corrections changed during validation")
         _write(path, doc)
         return {"record": record, "revision": _read(path, kb_id)[2], "applies_on": "next_graph_build"}
+
+
+def candidate_records(settings, kb_id, payloads):
+    """Correction records a candidate carries (governance foundation, item 7): each previewed against the published
+    graph like any record, with an id not used in the corrections file; they stay out of the file until the
+    candidate is published."""
+    if not payloads:
+        return []
+    if not isinstance(payloads, list) or any(not isinstance(p, dict) for p in payloads):
+        raise ValueError("records must be a list of correction records")
+    source_key, source = _source(settings, kb_id)
+    path = corrections_path(settings, kb_id)
+    with db.connect(settings.state_db) as con:
+        doc, corr, _ = _read(path, kb_id)
+        version, graph, schema, units = _current(settings, source_key, source, con)
+    from kb_pipeline.graph.candidates import candidate_ids
+    used = {r["id"] for r in doc.get("records") or []} | candidate_ids(settings, source)
+    out = []
+    for payload in payloads:
+        if payload.get("library_identity") != corr.get("identity") or not corr.get("identity"):
+            raise ValueError("library identity changed")
+        request = {k: v for k, v in payload.items() if k not in {"revision", "library_identity"}}
+        if request.get("id") in used:
+            raise ValueError("correction id already used")
+        record = prepare_record(request, graph, corr, graph_version=version, schema=schema, units=units)
+        record["request_sha"] = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        used.add(record["id"])
+        out.append(record)
+    return out
 
 
 def graph_comparisons(settings, kb_id, *, version=""):
@@ -123,5 +161,6 @@ def graph_comparisons(settings, kb_id, *, version=""):
     reports = []
     for path in sorted(directory.glob("*.json"), reverse=True):
         report = json.loads(path.read_text())
-        reports.append({k: report[k] for k in ("before", "after", "status", "review_required", "changed_inputs") if k in report})
+        reports.append({k: report[k] for k in ("before", "after", "status", "review_required", "changed_inputs", "candidate")
+                        if k in report})
     return {"reports": reports}

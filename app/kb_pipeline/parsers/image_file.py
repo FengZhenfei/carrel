@@ -106,7 +106,7 @@ def parse_image_file(
     # change anything, so the job fails for good instead of backing off.
     status = str(block.metadata.get("vlm_status") or "")
     if status == "failed":
-        raise RuntimeError(f"VLM caption failed for image file {path.name}: {block.metadata.get('vlm_error')}")
+        raise RuntimeError(f"VLM caption failed for image file {path.name}: {block.metadata.get('vlm_error') or 'unknown'}")
     if status == "skipped":
         reason = block.metadata.get("vlm_skip_reason")
         error = NonRetryableParseError if reason in PERMANENT_SKIP_REASONS else RuntimeError

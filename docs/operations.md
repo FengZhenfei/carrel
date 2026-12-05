@@ -57,6 +57,8 @@ are defined in [`kb_server/api.py`](../app/kb_server/api.py).
 | `GET` / `POST /api/llms`; `DELETE /api/llms/{name}` | Model registry (keys are write-only) |
 | `POST /api/services/{key}/restart`, `restart_all`, `stop_all` | Service controls for the rows in `KB_CONSOLE_SERVICES` |
 
+In **System settings → LLM → Edit**, you can change the display name while keeping the same Model ID and knowledge-base selections. In the registry API, `GET /api/llms` returns the stable key in `name` and the label in `display_name`. To rename, send the stable key in `original_name` and the new label in `name` along with the other settings. To create a new entry, send `original_name: null`.
+
 Label extraction starts with `POST /api/kbs/{kb_id}/graph_schema` (202),
 returns a task ID, and runs in the background. Read its status with `GET` on
 the same route; cancel with `POST .../graph_schema/cancel` and `task_id`.
@@ -234,6 +236,10 @@ and build state.
 
 For store recovery, preserve the state database and relevant runtime data
 before rebuilding indexes or projections.
+
+If turning off a graph reports a queue warning, the setting was saved. Keep the graph off and wait for the queued build to finish. To retry cancellation once the queue is writable, send `PUT /api/kbs/{kb_id}/config` to the console again with `{"graph_enabled":false}`, substituting the library ID. An empty `warnings` array confirms that the cancellation check completed. After refresh, the console disables **Save configuration** for a graph that is off. Re-enabling before dispatch can let the old request run.
+
+If a closed library's candidate directory stayed read-only through both cancellation and the worker's retry, restore write access first. While the library is still closed, retry `kb graph build --source <kb_id> --candidate --graph-version <original_version>` using the exact identifiers from the failed request. A closed library produces `unknown source '<kb_id>'; available:`. This message confirms the source is unavailable. In the same command output, look for `[graph] candidate request withdrawn: <kb_id> <original_version>` to confirm withdrawal before reopening the library and submitting the same correction ID.
 
 ## Development and tests
 

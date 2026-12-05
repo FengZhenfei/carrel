@@ -1,18 +1,21 @@
-"""Rule-based extraction: code, structured markdown and configuration files bypass the model and are routed by
-file type to deterministic graph builders.
+"""Rule-based extraction: code and configuration files bypass the model and are routed by file type to deterministic
+graph builders; structured markdown goes to the model like any document, and the rules add their records to it.
 
 They produce records of the same shape as model extraction (entities / relations / facts), so the merging,
 scoping, vectors, Neo4j and recall downstream are all shared.
 - code (.py): module / class / function / method / constant, with defines / has_method / calls / imports /
   inherits / depends_on edges. Symbol identity = the qualified name within the file scope (class / function /
   method are part, scoped per document); cross-file calls and imports point at the target file via scope_doc.
-- structured_md (SKILL.md / AGENTS.md / CLAUDE.md / README.md, or any md with frontmatter): a document entity
-  (skill / instructions / readme), frontmatter fields go into the fact layer, files referenced in the body get
-  references edges.
+- structured_md (SKILL.md / AGENTS.md / CLAUDE.md / README.md, or any md with frontmatter): the model reads the body
+  like any other document (F19: on the rules alone the body never reached the graph); the rules add a document
+  entity (skill / instructions / readme) and references edges to files of the KB to the model's records, and the
+  frontmatter fields go into the fact layer (by rule only: the body is not sent to fact extraction).
 - config (json / yaml / toml / requirements.txt): key paths go into the fact layer; requirements packages become
   package entities with depends_on edges. A config file that cannot be parsed (a format without a parser,
   PyYAML not installed, invalid syntax) goes to llm as plain text rather than leaving an empty shell without facts.
-Everything else is llm (the existing model extraction).
+- code_plain (styles, templates, SQL, XML data and schemas...): only a file entity, no calls.
+Everything else is llm (the existing model extraction), web pages (.html / .htm) included: the parser reads their
+text, and that text is a document like any other.
 """
 from __future__ import annotations
 
@@ -49,9 +52,11 @@ PREDICATES = [
 ALLOWED_ENDS = {p["name"]: (set(p["source_parents"]), set(p["target_parents"])) for p in PREDICATES}
 
 CONFIG_SUFFIXES = {".json", ".yaml", ".yml", ".toml", ".json5", ".ini", ".cfg", ".conf"}
-# Code with a syntax tree goes to code; other source-like text (styles, templates, SQL, fish...) goes to code_plain:
-# only a file entity is built, no calls are spent
-CODE_PLAIN_SUFFIXES = {".css", ".scss", ".vue", ".svelte", ".sql", ".fish", ".xml", ".html", ".htm"}
+# Code with a syntax tree goes to code; other source-like text (styles, templates, SQL, fish, XML data and XML
+# schemas...) goes to code_plain: only a file entity is built, no calls are spent. An XML schema (.xsd) is a list of
+# type definitions: sent to the model it gave type names and related_to edges only (F19, 2026-12-02). Web pages
+# (.html / .htm) are not here: the parser reads their text, and that text goes to the model like any document
+CODE_PLAIN_SUFFIXES = {".css", ".scss", ".vue", ".svelte", ".sql", ".fish", ".xml", ".xsd"}
 _CODE_EXTS = {".py"}
 try:
     from ..parsers.code_symbols import LANGUAGE_BY_SUFFIX as _TS_LANGS
@@ -73,7 +78,7 @@ _STDLIB = set(getattr(sys, "stdlib_module_names", ()))
 
 
 def route_for(rel_path: str, *, first_line: str | None = None) -> str:
-    """File -> graph builder: code / config / structured_md / llm."""
+    """File -> graph builder: code / config / code_plain / structured_md / llm."""
     name = rel_path.rsplit("/", 1)[-1]
     lower = name.lower()
     suffix = "." + lower.rsplit(".", 1)[-1] if "." in lower else ""
@@ -174,11 +179,42 @@ class DeterministicExtractor:
                 # shell entity, and the model would not pick it up either
                 route = "llm"
                 self.route_counts["config_unparsed"] += 1
+            elif route == "code" and self._analysis(rel).get("unparsed"):
+                # a .py file that does not parse (a syntax error, a stray null byte, nesting too deep): its symbols
+                # cannot be read, and on the code route it gave no node at all, not even the module (C17(c)). Like an
+                # unparseable configuration file, it goes to the model as plain text
+                route = "llm"
+                self.route_counts["code_unparsed"] += 1
             self._routes[rel] = route
         return self._routes[rel]
 
     def wants(self, unit: Unit) -> bool:
+        """The rules alone build this unit: it is not sent to the model (code, configuration, other source files)."""
+        return self.route(unit) not in ("llm", "structured_md")
+
+    def adds(self, unit: Unit) -> bool:
+        """The model reads this unit and the rules add their records to the model's (structured markdown, F19)."""
+        return self.route(unit) == "structured_md"
+
+    def uses_rules(self, unit: Unit) -> bool:
+        """Any rule route, alone or added to the model's records: such a unit's facts come from the rules only."""
         return self.route(unit) != "llm"
+
+    def with_rule_records(self, unit: Unit, row: dict[str, Any]) -> dict[str, Any]:
+        """A stored model extraction of a unit the rules add to, with the rule records appended and marked
+        (rule_record). Done when the build reads the rows, not when it stores them: the stored row stays the model's
+        own output, so a malformed reply that left no records is still retried (unit_cache.valid_ids), and a change
+        of the rules needs no new call. The merge keeps the marked records the rules' own: they key and resolve their
+        names as a rule row did and keep the unit kind a rule row had; a model mention that keys to the same node
+        joins it without voting on its type (merge_extractions)."""
+        res = self.extract(unit)
+        out = dict(row)
+        out["entities"] = list(row.get("entities") or []) + [{**e, "rule_record": True} for e in res.entities]
+        out["relations"] = list(row.get("relations") or []) + [{**r, "rule_record": True} for r in res.relations]
+        out["stats"] = {**(row.get("stats") or {}), "rule_records": {"builder": res.stats["builder"],
+                                                                     "entities": len(res.entities),
+                                                                     "relations": len(res.relations)}}
+        return out
 
     def is_first_unit(self, unit: Unit) -> bool:
         return self.first_order.get(unit.doc_id, unit.order) == unit.order
@@ -209,8 +245,9 @@ class DeterministicExtractor:
                 try:
                     blocks = python_symbol_blocks(text)
                     out["ok"] = True
-                except SyntaxError:
+                except (SyntaxError, ValueError, RecursionError):
                     blocks = []
+                    out["unparsed"] = True
             elif out["language"]:
                 try:
                     blocks = symbol_blocks(text, out["language"]) or []
@@ -518,7 +555,7 @@ class DeterministicExtractor:
         facts: list[dict[str, Any]] = []
         is_first = self.is_first_unit(unit)
         if is_first:
-            ents.append(_entity(title, etype, description, aliases=aliases))
+            ents.append({**_entity(title, etype, description, aliases=aliases), "document_title": True})
         frontmatter_units = [u for u in self.units_by_doc[unit.doc_id] if "md-fm" in u.block_ids]
         for k, v in fields.items():
             if k in ("name", "description", "title") or not str(v).strip():
@@ -545,7 +582,7 @@ class DeterministicExtractor:
                 continue
             seen.add(target)
             if not is_first:
-                ents.append(_entity(title, etype, description, aliases=aliases))
+                ents.append({**_entity(title, etype, description, aliases=aliases), "document_title": True})
                 is_first = True
             troute = route_for(target)
             ttype = "module" if troute == "code" else ("config_file" if troute == "config" else "document")

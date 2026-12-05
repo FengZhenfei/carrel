@@ -6,8 +6,11 @@ from typing import Any
 
 from ..models import ParsedBlock
 from .common import bbox, caption_of, clean_text, footnote_of, item_text, label_of, markdown_to_blocks, maybe_int
-from .mineru_pdf import MinerUServiceError, resolve_image_path, save_mineru_images
+from .mineru_pdf import MinerUServiceError, missing_picture_file, resolve_image_path, save_mineru_images, unread_picture
 from .service_clients import call_mineru_sync, extract_content_list, extract_images, extract_markdown, mineru_parser_profile
+
+# The line written between a slide's own text and its speaker notes
+SPEAKER_NOTES_MARKER = "SPEAKER NOTES:"
 
 
 def mineru_pptx_blocks(
@@ -16,7 +19,10 @@ def mineru_pptx_blocks(
     path: Path,
     cache_dir: Path,
     timeout: int = 43200,
+    unread_pictures: list[ParsedBlock] | None = None,
 ) -> list[ParsedBlock]:
+    """unread_pictures, when given, receives one block for every picture the recogniser named without delivering
+    its file (mineru_pdf.unread_picture). They are not part of the returned sequence."""
     out_json = cache_dir / "mineru" / "pptx-result.json"
     out_md = cache_dir / "mineru" / "pptx-result.md"
     try:
@@ -61,7 +67,14 @@ def mineru_pptx_blocks(
         footnote = footnote_of(item)
         if footnote:
             text = f"{text}\nFOOTNOTE: {footnote}".strip()
-        if not text and not image_path:
+        # A picture whose file did not come with the result: reported once, on the side; its caption is kept in a
+        # picture block without a file, and with neither caption nor text the item is dropped as before
+        # (mineru_pdf.missing_picture_file)
+        unread = missing_picture_file(item, raw_type, image_path)
+        if unread and unread_pictures is not None:
+            unread_pictures.append(unread_picture(item, raw_type, unread, doc_type="pptx", number=len(unread_pictures) + 1,
+                                                  parser_profile=mineru_parser_profile(payload, "mineru-3.4.4-pptx-v1")))
+        if not text and not image_path and not (unread and caption_of(item)):
             continue
 
         if "table" in raw_type:
@@ -139,8 +152,11 @@ def aggregate_mineru_slide_blocks(blocks: list[ParsedBlock], path: Path) -> list
         heading = clean_heading_text(first_line) if len(first_line) <= 80 else ""
         if heading:
             slide_titles[slide] = heading
+        notes_from = None
         if notes:
-            text = (text + "\n\n" if text else "") + "SPEAKER NOTES:\n" + notes
+            body = text + "\n\n" if text else ""
+            notes_from = len(body)          # where the marker line starts in the merged text
+            text = body + SPEAKER_NOTES_MARKER + "\n" + notes
         if not text:
             continue
         merged.append(
@@ -159,6 +175,10 @@ def aggregate_mineru_slide_blocks(blocks: list[ParsedBlock], path: Path) -> list
                     "merged_block_count": len(slide_blocks),
                     "source_block_ids": [block.block_id for block in slide_blocks],
                     "section_path": [heading] if heading else [],
+                    # Offset of the SPEAKER NOTES line in text: everything from it on is speaker notes. The
+                    # chunker repeats that line at the start of a later chunk that begins inside the notes, so a
+                    # note never reads as slide text (sections.NotesBoundary); used for chunking only
+                    **({"notes_from": notes_from} if notes_from is not None else {}),
                 },
             )
         )
@@ -186,32 +206,55 @@ def aggregate_mineru_slide_blocks(blocks: list[ParsedBlock], path: Path) -> list
 
 
 def normalize_pptx_slide_indexes(content: list[dict[str, Any]]) -> dict[int, int | None]:
-    raw_pages = [raw_page(item) for item in content]
-    numeric_pages = [page for page in raw_pages if page is not None]
-    if not numeric_pages:
+    """The slide, counted from 1, of every item of a presentation's content list.
+
+    The recogniser numbers the items with page_idx: the slide's position counted from 0, and a slide that yields
+    no item still takes its number. An item that carries page_idx is therefore on slide page_idx + 1, whatever the
+    other items say. The start of the count used to be guessed from the smallest number seen: a deck whose first
+    slide is empty begins at 1, was read as counted from 1, and every citation of it pointed one slide early.
+
+    Only an item without page_idx is read the earlier way. An older key (page, page_id, page_no) does not say
+    where it starts counting, so that is still guessed, from the items that carry such a key and from nothing
+    else. An item without any number stays on the slide of the item before it; before the first numbered item it
+    is on slide 1 when one of those items has content, and its slide is unknown otherwise.
+    """
+    positions = [slide_position(item) for item in content]
+    older = [None if positions[idx] is not None else older_page(item) for idx, item in enumerate(content)]
+    numbered = [idx for idx in range(len(content)) if positions[idx] is not None or older[idx] is not None]
+    if not numbered:
         return {idx: None for idx, _ in enumerate(content)}
 
-    first_numeric_idx = next((idx for idx, page in enumerate(raw_pages) if page is not None), None)
-    has_leading_none = first_numeric_idx is not None and any(
-        meaningful_item(item) and raw_pages[idx] is None for idx, item in enumerate(content[:first_numeric_idx])
-    )
-    min_page = min(numeric_pages)
-    if min_page == 0:
-        offset = 1
-    elif min_page == 1 and has_leading_none:
-        offset = 1
-    else:
-        offset = 0
+    has_leading_none = any(meaningful_item(item) for item in content[:numbered[0]])
+    older_pages = [page for page in older if page is not None]
+    older_offset = 0
+    if older_pages:
+        min_page = min(older_pages)
+        if min_page == 0 or (min_page == 1 and has_leading_none):
+            older_offset = 1
 
     result: dict[int, int | None] = {}
     current_slide = 1 if has_leading_none else None
-    for idx, page in enumerate(raw_pages):
-        if page is None:
-            result[idx] = current_slide
-            continue
-        current_slide = page + offset
+    for idx in range(len(content)):
+        if positions[idx] is not None:
+            current_slide = positions[idx] + 1
+        elif older[idx] is not None:
+            current_slide = older[idx] + older_offset
         result[idx] = current_slide
     return result
+
+
+def slide_position(item: dict[str, Any]) -> int | None:
+    """page_idx when it can be a position: a whole number from 0 on."""
+    value = maybe_int(item.get("page_idx"))
+    return value if value is not None and value >= 0 else None
+
+
+def older_page(item: dict[str, Any]) -> int | None:
+    for key in ("page", "page_id", "page_no"):
+        value = maybe_int(item.get(key))
+        if value is not None:
+            return value
+    return None
 
 
 def raw_page(item: dict[str, Any]) -> int | None:

@@ -133,15 +133,20 @@ def _client(responses, **kw) -> ChatClient:
 
 def _schema_entry(vid: str, types, *, language: str = "", definitions=None, scopes=None, predicates=(), profile=None,
                   examples: str = "", **extra) -> dict:
-    """模式版本条目(版本环里存的形状:LinkML + 语料示例 + 元信息)。types 是 [(类型, 父类), …] 或类型名列表(父类按 entity)。"""
+    """模式版本条目(版本环里存的形状:LinkML + 语料示例 + 元信息)。types 是 [(类型, 父类), …] 或类型名列表(父类按 entity)。
+    Not given definitions / profile, it is a complete induced version (B1: every type has a definition, the profile
+    has a valid axis), like the ones label extraction makes; pass them to build a specific or an incomplete one."""
     from kb_pipeline.ontology import normalize_model, to_linkml
 
     rows = []
     for t in types:
         name, parent = (t if isinstance(t, (tuple, list)) else (t, "entity"))
-        rows.append({"name": name, "is_a": parent, "description": (definitions or {}).get(name, ""),
+        description = (definitions or {}).get(name, "") if definitions is not None else f"A {name} as the test corpus uses it."
+        rows.append({"name": name, "is_a": parent, "description": description,
                      "scope": (scopes or {}).get(name, "")})
-    model, _ = normalize_model({"language": language, "types": rows, "predicates": list(predicates), "profile": profile or {}})
+    if profile is None:
+        profile = {"axis": "none"}
+    model, _ = normalize_model({"language": language, "types": rows, "predicates": list(predicates), "profile": profile})
     return {"id": vid, "linkml": to_linkml(model, name="kb_test", version=vid), "examples": examples, **extra}
 
 

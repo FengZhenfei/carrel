@@ -99,7 +99,7 @@ TXT = {
     "sec_rest": "━━ Full text of the other sources ━━",
     "sec_rest_must": "━━ Full text of the sources (continued from the previous page; to be read) ━━",
     "continued": "(continued from the previous page)",
-    "maybe_more": "⚠ The length of this document is not known and one command reads at most {n} chunks; there may be more: read on with context --ref {ref} --before 0 --after {m}",
+    "maybe_more": "Read {n} of an unknown total, so there may be more: read on with context --ref {ref} --before 0 --after {m}",
     "position": "chunk {k} of {n}",
     "same_header": "HEADER: same as {label}",
     "page_head": "call {id} · {op} · page {page} of {total}",
@@ -138,7 +138,6 @@ TXT = {
     "picture_text": "picture description",
     "unlocated": "the excerpt did not locate the far end; context --ref {ref} when needed",
     "inactive": "evidence no longer active",
-    "violation": "the end types do not fit this kind of relation; judge it by the excerpt",
     "same_excerpt": "same excerpt as {label}",
     "no_evidence": "no evidence text retrieved",
     "total_page": "{total} in all, this page {first}–{last}",
@@ -573,7 +572,11 @@ def relation_notes(row):
     conditions = row.get("conditions") or {}
     if isinstance(conditions, dict):
         notes.extend(str(k) + "=" + str(v) for k, v in conditions.items())
-    if row.get("quality_state") == "needs_review" or row.get("type_violation"):
+    # two different things: the end types do not fit this kind of relation (a check at extraction, the relation is
+    # walked at a lower weight), and the relation's own evidence needs checking (a conflict, an uncertain polarity)
+    if row.get("type_violation"):
+        notes.append("type_unverified")
+    if row.get("quality_state") == "needs_review":
         notes.append("needs_review")
     return " [" + "; ".join(notes) + "]" if notes else ""
 
@@ -617,7 +620,10 @@ def fact_body(row):
         return row["hint"]
     value = "" if row.get("value") is None else str(row["value"]).strip()
     if not value or not row.get("subject"):
-        return row.get("text")
+        text = row.get("text")
+        if text and row.get("time_basis") == "unknown":
+            return text + TXT["dot"] + fact_time(row)
+        return text
     unit = str(row.get("unit") or "").strip()
     head = TXT["dot"].join(str(x).strip() for x in (row.get("subject"), row.get("property") or row.get("concept")) if x)
     body = head + " = " + value + (" " + unit if unit and unit.casefold() not in value.casefold() else "")
@@ -628,11 +634,14 @@ def fact_body(row):
 
 
 def fact_time(row):
-    if row.get("time_basis") == "unknown" and row.get("period_text"):
-        return str(row["period_text"]) + " (time unresolved)"
+    period = str(row.get("period_text") or "").strip()
+    if row.get("time_basis") == "unknown":
+        unresolved = period + " (time unresolved)" if period else "fact time unresolved"
+        if row.get("observed"):
+            return unresolved + TXT["dot"] + TXT["doc_date"].format(d=row["observed"])
+        return unresolved
     when = str(row.get("when") or row.get("valid_from") or row.get("observed_at") or row.get("observed") or "").strip()
     label = {"reported": "reported observation", "document": "document date"}.get(row.get("time_basis"))
-    period = str(row.get("period_text") or "").strip()
     return when + (" (" + label + ")" if when and label else "") + (" · " + period if period and period != when else "")
 
 
@@ -1065,7 +1074,7 @@ def view_neighbors(envelope, limit=PAGE_BYTES):
     for x in r.get("neighbors") or []:
         label = "N" + str(x.get("n"))
         other = x.get("other") or {}
-        notes = relation_time(x) + ([status_flag(x)] if status_flag(x) else []) + ([TXT["violation"]] if x.get("type_violation") else [])
+        notes = relation_time(x) + ([status_flag(x)] if status_flag(x) else [])
         out.append("[" + label + "] " + arrow(x) + " " + str(other.get("title")) + par(other.get("type"), TXT["relations_n"].format(n=other.get("degree")))
                    + notes_of(notes))
         ev = next((e for e in x.get("evidence") or [] if e.get("excerpt")), None) or next(iter(x.get("evidence") or []), None)
@@ -1634,6 +1643,8 @@ def read_context(url, token, timeout, data, whole=False):
                 if total > CONTEXT_MAX:
                     raise ValueError(too_long(total))
                 hi = total - 1
+            elif total:
+                hi = min(hi, total - 1)
         else:
             merged["sources"] = (merged.get("sources") or []) + rows
             merged["tokens_total"] = (merged.get("tokens_total") or 0) + (result.get("tokens_total") or 0)

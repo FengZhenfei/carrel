@@ -12,7 +12,8 @@ import json
 import re
 import unicodedata
 
-from .temporal import find_dates, parse_date
+from .temporal import _MONTHS, _date_spans, find_dates, parse_date
+from .units import dedupe_overlap
 
 VERSION = "source-time-v6"
 _DOC = re.compile(r"^(?:本报告|本文件|全文|All .{0,90}in this report|Throughout this report)", re.I)
@@ -154,8 +155,9 @@ def chunk_contexts(chunks):
         if c.block_type not in {"code", "table"}:
             # A compact, complete sentence is sufficient. Never consume the body
             # of a fenced example or let a lengthy paragraph become extra input.
-            for line in c.text.splitlines():
-                for quote in re.split(r"(?<=[。!?])\s*|(?<!\d)\.(?!\d)\s*", line.strip()):
+            for line in _statement_text(c.text).splitlines():
+                stripped = line.strip()
+                for quote in (stripped[a:b] for a, b in _sentence_spans(stripped)):
                     if not quote or len(quote) > 500 or not _DECLARATION.search(quote):
                         continue
                     lead = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?", "", quote)
@@ -168,28 +170,242 @@ def chunk_contexts(chunks):
                     if scope == "document" and not any(_norm(v["quote"]) == _norm(quote) for v in document):
                         document.append(record)
         records[c.chunk_uid] = values
-    result, active, previous = {}, {}, ()
+    result, active, previous, before, pending = {}, {}, (), None, set()
+    # "this section" is passed on along the section it stands in, to that section's later chunks and its subsections.
+    # A chunk covering several sections places its statement by the heading lines in its text (each later section
+    # starts at its heading); neither the block nor a common parent does: a merged block runs on into later sections,
+    # and "this section" inside one subsection is not the parent's statement, and both used to pass it to later
+    # chapters. Each place a statement is written belongs to its own section: the same sentence in force for another
+    # section does not stand in for it, and one in the chunk's overlap (the start that repeats the chunk before it) is
+    # a copy that adds nothing, unless the chunk before it could not place it. Where a statement in such a chunk
+    # stands cannot be told, a section still open at the chunk's end whose inherited date it could change (it may be
+    # that section's own statement) gets none, nor do the sections under it, until a statement or dated heading of
+    # their own.
     for c in chunks:
-        path = tuple(c.section_path)
+        paths = _section_list(c)
+        mixed = len(paths) > 1
+        # the overlap repeats the end of the chunk before it, which lies in the section that chunk ended in: without
+        # that section here, a repeated start is two sections saying the same, not a copy
+        copied = _overlap(before, c) if mixed and previous in paths else 0
+        # with an overlap the chunk goes on in that section: sections listed ahead of it are the overlap reaching back
+        # over a heading, which does not end that section or what is in force there. Without one, a section met again
+        # by its path is entered anew (a later section of the same title, or the text going back to it)
+        later = paths[paths.index(previous):] if copied else paths
+        path = _common(later) if mixed else tuple(c.section_path)
+        end = paths[-1] if mixed else path              # the section the chunk's text ends in
+        kept = len(path)                                # the levels still in force from the chunk before it
         if path != previous:
-            common = 0
+            kept = 0
             for a, b in zip(path, previous):
                 if a != b:
                     break
-                common += 1
-            active = {level: values for level, values in active.items() if level <= common}
+                kept += 1
+            active = {level: values for level, values in active.items() if level <= kept}
         local = [r for r in records[c.chunk_uid] if r["scope"] == "section"]
-        if local:
-            # Overlap copies of the same declaration do not start a new scope.
-            old = active.get(len(path), []) if path == previous else []
-            active[len(path)] = {(_norm(r["quote"])): r for r in local + old}.values()
-            active[len(path)] = list(active[len(path)])
-        elif path != previous and path and _time_heading(path[-1]) and len(find_dates(path[-1])) == 1:
-            active[len(path)] = [_record(c, path[-1], "section", heading=True)]
-        selected = active[max(active)] if active else document
+        unplaced = []
+        if not mixed:
+            # the date in the heading of each section the chunk enters holds there, also one entered on the way to its
+            # own section (a dated section whose heading is followed at once by a subsection's), unless the chunk's
+            # own statement takes its section's place
+            for k in range(kept + 1, len(path) + 1):
+                if _dated_heading(path[k - 1]) and not (k == len(path) and local):
+                    active[k] = [_record(c, path[k - 1], "section", heading=True)]
+            if local:
+                # Overlap copies of the same declaration do not start a new scope.
+                old = active.get(len(path), []) if path == previous else []
+                active[len(path)] = {(_norm(r["quote"])): r for r in local + old}.values()
+                active[len(path)] = list(active[len(path)])
+            selected = active[max(active)] if active else document
+        else:
+            starts = _section_starts(c.text, paths)
+            sentences = [(at, _norm(s)) for at, s in _sentences(c.text)]
+            placed: dict[int, list] = {}
+            for r in local:
+                key = _norm(r["quote"])
+                # the places it is written as a sentence of its own past the overlap. A copy in the overlap of one the
+                # chunk before it placed adds nothing; of one it could not place, it is still not placed
+                places = [at for at, s in sentences if s == key and at >= copied]
+                if key in pending and any(s == key and at < copied for at, s in sentences):
+                    unplaced.append(r)
+                if not places:
+                    continue
+                if starts is not None:
+                    owners = [paths[max(i for i, b in enumerate(starts) if b <= at)] for at in places]
+                elif copied and len(later) == 1:
+                    owners = later                  # past the overlap the chunk is in one section
+                else:
+                    if r not in unplaced:
+                        unplaced.append(r)
+                    continue
+                for owner in dict.fromkeys(owners):
+                    if end[:len(owner)] == owner:                          # its section goes on after the chunk
+                        placed.setdefault(len(owner), []).append(r)
+            # the date in the heading of each section the chunk enters that goes on after it holds there (also one
+            # entered on the way to a subsection), unless a statement placed at its level takes its place
+            headings = {k: [_record(c, end[k - 1], "section", heading=True)] for k in range(kept + 1, len(end) + 1)
+                        if k not in placed and _dated_heading(end[k - 1])}
+            entered = {**active, **{k: v for k, v in headings.items() if k <= len(path)}}
+            selected = local or (entered[max(entered)] if entered else document)
+            after = {**active, **headings}
+            for level, values in placed.items():
+                # merged with what is in force at that level, which is the same section's: a copy adds nothing
+                after[level] = list({_norm(r["quote"]): r for r in values + after.get(level, [])}.values())
+            for p in sorted((p for p in paths if end[:len(p)] == p), key=len) if unplaced else ():
+                if not p and after.get(0):
+                    # a part outside any section applies to all that follows: it counts only while it has no statement
+                    # of its own in force, so that one chunk that cannot be told does not take every later date
+                    continue
+                levels = [k for k in after if k <= len(p)]
+                inherited = after[max(levels)] if levels else document
+                if inherited and _differ(list(inherited) + unplaced):
+                    after = {k: v for k, v in after.items() if k < len(p)}
+                    after[len(p)] = []                                      # withheld from this section down
+                    break
+            active = after
         result[c.chunk_uid] = list(selected) + calendar_context
-        previous = path
+        previous, before, pending = end, c, {_norm(r["quote"]) for r in unplaced}
     return result
+
+
+_SENTENCE_BREAK = re.compile(r"(?<=[。!?])\s*|(?<!\d)\.(?!\d)\s*")
+# What a full stop does not end: a month's abbreviation before its day (as of Dec. 31, 2023), and the letters of an
+# initialism (the U.S. market). "as of Dec. 31, 2023" and "the U.S. market" were cut in two there, and the statement
+# lost its date. One capital with a full stop does end a sentence (Appendix A. In this section ...). The month names
+# are temporal's own table
+_MONTH_ABBREVIATIONS = {m for m in _MONTHS if len(m) <= 4}
+_INITIALISM_INSIDE_RE = re.compile(r"(?:^|(?<=[^A-Za-z]))[A-Z]$")           # U in U.S. (followed at once by S.)
+_INITIALISM_END_RE = re.compile(r"(?:^|(?<=[^A-Za-z]))[A-Z]\.[A-Z]$")        # U.S at the full stop that closes U.S.
+
+
+def _sentence_spans(line):
+    """(start, end) of each sentence of one line, split as _SENTENCE_BREAK splits it, except at an abbreviation."""
+    spans, start = [], 0
+    for m in _SENTENCE_BREAK.finditer(line):
+        if m.end() > m.start() and line[m.start()] == "." and m.end() < len(line):
+            before, after = line[:m.start()], line[m.end():]
+            word = re.search(r"[A-Za-z]+$", before)
+            if word and word.group(0).lower() in _MONTH_ABBREVIATIONS and after[:1].isdigit():
+                continue
+            if _INITIALISM_INSIDE_RE.search(before) and re.match(r"[A-Z]\.", line[m.start() + 1:m.start() + 3]):
+                continue
+            if _INITIALISM_END_RE.search(before) and (after[:1].islower() or after[:1].isdigit()):
+                continue
+        spans.append((start, m.start()))
+        start = m.end()
+    spans.append((start, len(line)))
+    return spans
+
+
+# A declaration word whose date follows it: a statement that ends its line with one goes on into the next line when
+# that line starts with the date (本报告数据截至 / 2024年3月31日)
+_DATE_WORD_END_RE = re.compile(r"(?:截至|截止|\bas\s+(?:of|at))\s*$", re.I)
+_STATEMENT_LEAD = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?")
+
+
+def _statement_text(text):
+    """The text with a line break inside a statement turned into a space, so its date is read whole. A statement that
+    starts a line's last sentence (本节..., In this section...) goes on into the next line only where that line
+    completes its date: a date the break cut in two (本节数据截至2024年 / 3月31日, as of Dec. / 31, 2023), or the date
+    of a declaration word that ends the line (本报告数据截至 / 2024年3月31日). The chunker puts sentences on lines of
+    their own, so a line break is a sentence's end everywhere else: joining any unfinished-looking line took the next
+    sentence's dates into the statement (an independent review). Every other character stays where it was, so
+    offsets into the text hold."""
+    lines = str(text or "").splitlines(keepends=True)
+    out = list(lines)
+    for i in range(len(lines) - 1):
+        line, nxt = lines[i], lines[i + 1]
+        if not line.endswith("\n") or not nxt.strip():
+            continue
+        # the line's last sentence, judged with the next line's first character after it: a month's abbreviation may
+        # end the line and its day start the next (as of Dec. / 31, 2023)
+        probe = line.strip() + " " + nxt.strip()[:1]
+        tail = probe[slice(*_sentence_spans(probe)[-1])][:-2] if probe.endswith(" " + nxt.strip()[:1]) else ""
+        lead = _STATEMENT_LEAD.sub("", tail)
+        if not tail or not (_DOC.match(lead) or _SECTION.match(lead)):
+            continue
+        joined = tail + " " + nxt.strip()
+        across = set(find_dates(joined)) - set(find_dates(tail)) - set(find_dates(nxt))
+        # a declaration word ending the line goes on only into a line that opens with its date (light markup aside):
+        # "本报告数据截至" / "尚未确定，下一次复核为2024年3月31日。" took the review's date (Codex's review)
+        lead = re.sub(r"^[\s*_`>\"“'‘(（\[【]+", "", nxt)
+        opens = _DATE_WORD_END_RE.search(tail) and any(a == 0 for a, _, _ in _date_spans(lead[:40]))
+        if across or opens:
+            out[i] = out[i][:-1] + " " if out[i].endswith("\n") and not out[i].endswith("\r\n") else out[i]
+    return "".join(out)
+
+
+def _sentences(text):
+    """(offset, sentence) for each sentence of the text, split as chunk_contexts splits a line to find statements."""
+    offset = 0
+    for line in _statement_text(text).splitlines(keepends=True):
+        stripped = line.strip()
+        start = offset + len(line) - len(line.lstrip())
+        for a, b in _sentence_spans(stripped):
+            yield start + a, stripped[a:b]
+        offset += len(line)
+
+
+def _overlap(before, chunk) -> int:
+    """How long the start of a chunk's text is that repeats the end of the chunk before it: the chunker's overlap,
+    found as the unit text finds it (the chunk before it in the same block)."""
+    if before is None or before.block_id != chunk.block_id or before.chunk_index + 1 != chunk.chunk_index:
+        return 0
+    return len(chunk.text) - len(dedupe_overlap(before.text, chunk.text))
+
+
+def _differ(records) -> bool:
+    """Whether records say different things: in conflict, or of another kind or other dates."""
+    return conflicted(records) or len({(r["kind"], tuple(r["dates"])) for r in records}) > 1
+
+
+def _dated_heading(title) -> bool:
+    return _time_heading(title) and len(find_dates(title)) == 1
+
+
+def _section_list(chunk) -> list[tuple[str, ...]]:
+    """The chunk's section_paths without repeats, in the order the chunker recorded them (the order of the text)."""
+    paths: list[tuple[str, ...]] = []
+    for raw in getattr(chunk, "section_paths", None) or []:
+        path = tuple(str(x) for x in (raw or []) if str(x).strip())
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _common(paths) -> tuple[str, ...]:
+    common = paths[0]
+    for p in paths[1:]:
+        k = 0
+        while k < min(len(common), len(p)) and common[k] == p[k]:
+            k += 1
+        common = common[:k]
+    return common
+
+
+def _heading_key(text) -> str:
+    # a heading line as Markdown writes it, or as a block title is written into merged text ("TITLE: x")
+    return _norm(re.sub(r"^\s*(?:#{1,6}\s*|TITLE:\s*)", "", str(text or ""))).strip("*_")
+
+
+def _section_starts(text, paths):
+    """Where each section of a chunk covering several sections starts in its text: the first at the start, each later
+    one at the line that is its heading, the headings in the order of the sections. None when that cannot be told: a
+    section with no heading line, or a heading line found more than once or out of order."""
+    starts, keys, offset = [], [], 0
+    for line in text.splitlines(keepends=True):
+        starts.append(offset)
+        keys.append(_heading_key(line))
+        offset += len(line)
+    bounds, last = [0], -1
+    for p in paths[1:]:
+        if not p:
+            return None
+        hits = [i for i, key in enumerate(keys) if key == _heading_key(p[-1])]
+        if len(hits) != 1 or hits[0] <= last:
+            return None
+        last = hits[0]
+        bounds.append(starts[last])
+    return bounds
 
 
 def _record(chunk, quote, scope, *, heading=False):
@@ -243,7 +459,38 @@ If contexts conflict, leave inherited time unresolved; local explicit time can s
 """
 
 
+# B3: in the extraction prompt, a unit with no source time context gets this short base and NO_RECORDS_LINE instead of
+# INSTRUCTIONS, whose rules are about using inherited records, and an empty record list; the distinctions that hold for
+# any text stay. The fact prompts keep the full block (prompt_context).
+BASE_INSTRUCTIONS = """
+Time semantics:
+- Publication date is provenance, not the occurrence/effective date of every assertion. A date or table column
+  written next to an assertion takes precedence over the document date.
+- Years in names, identifiers, instrument maturities or law titles do not date other assertions. Keep timeless
+  definitions/examples undated; do not infer time merely from a nearby date.
+- A reporting/experimental period is NOT a validity period: put the window in period_text and its end in
+  observed_at, and leave valid_from/valid_until empty. Use valid_from/valid_until only for explicit event timing or
+  genuinely effective/expiring states (appointments, policies, contracts).
+- For relationships observed_at and period_text go in the final JSON metadata object; for facts, in the fact JSON
+  object.
+"""
+
+
+NO_RECORDS_LINE = ("TIME CONTEXT: no source time records apply. Take valid_from, valid_until, observed_at and period_text "
+                   "only from times this text itself states (relative ones resolved with the document date).")
+
+
+def extraction_context(unit):
+    """Append time context after the extraction instructions. With no source time records,
+    identify the fields to leave empty so the model can still extract undated relations."""
+    if getattr(unit, "time_contexts", []):
+        return prompt_context(unit)
+    return BASE_INSTRUCTIONS.strip() + "\n" + NO_RECORDS_LINE
+
+
 def prompt_context(unit):
+    """The full time block: the rules about inherited records and the unit's records (an empty list when it has
+    none). The fact prompts place it before the text; the extraction prompt uses it for units with records."""
     records = getattr(unit, "time_contexts", [])
     # Keep operational source IDs/version hashes out of the prompt; the program
     # attaches those from the validated record, not from model-generated strings.

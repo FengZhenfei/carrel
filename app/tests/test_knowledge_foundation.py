@@ -119,11 +119,14 @@ def test_source_snapshot_order_is_stable_and_retains_duplicates():
                                   {"reject": ["Shared"]}, {"merge": [["Shared", "Distinct"]]},
                                   {"separate": [["Shared", "Distinct"]]}])
 def test_legacy_name_rules_never_pick_one_of_several_scoped_objects(rule):
+    from kb_pipeline.graph.corrections import apply_entity_rules
     rows = [entity("one", "a"), entity("two", "b"), entity("three", "c", title="Distinct")]
     before = copy.deepcopy(rows)
-    kept, _, stats, pairs = apply_entity_corrections(rows, [], parse_corrections({"entities": rule}), known_types=["object", "person"])
+    corr = parse_corrections({"entities": rule})
+    kept, rels, stats, pairs = apply_entity_corrections(rows, [], corr, known_types=["object", "person"])
+    kept, _, after = apply_entity_rules(kept, rels, corr, known_types=["object", "person"])     # after resolution
     assert kept == before and not pairs
-    assert stats["ambiguous_names"] == ["Shared"]
+    assert sorted(set(stats["ambiguous_names"]) | set(after["ambiguous_names"])) == ["Shared"]
 
 
 def governance_fixture():
@@ -152,7 +155,9 @@ def test_stale_or_revoked_correction_cannot_change_an_entity(stale):
     units, schema, graph, corr, payload = governance_fixture()
     record = prepare_record(payload, graph, corr, graph_version="v1", schema=schema, units=units)
     corr["records"] = [record]
-    if stale == "schema": corr["_context"]["schema_sha"] = "changed"
+    if stale == "schema":            # the target type now means something else
+        corr["_context"] = context(ExtractionSchema(("object", "person"), type_definitions={
+            "object": "A thing", "person": "A person employed by the company"}), units)
     if stale == "source": corr["_context"]["source_units"]["ub"] = "changed"
     if stale == "library": corr["identity"] = "generation-b"
     if stale == "revoked": record["state"] = "revoked"

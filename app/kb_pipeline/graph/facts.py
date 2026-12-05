@@ -18,7 +18,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
-from . import prompts
+from . import failures, prompts
 from .extract import normalize_name, strip_math
 from .llm import ChatClient, LLMSpec
 from .tabletext import FACTS_EXPAND_WIDE_TABLES, expand_wide_tables
@@ -107,6 +107,62 @@ def _nfkc(text: str) -> str:
     return unicodedata.normalize("NFKC", text)
 
 
+_SUFFIX_MAGNITUDES = {"k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "B": 1e9,
+                      "Ki": 1024., "Mi": 1024.**2, "Gi": 1024.**3}
+_BYTE_BASES = {"B", "byte", "bytes", "Byte", "Bytes", "B/s", "Bps", "byte/s", "bytes/s", "Byte/s", "Bytes/s"}
+_BIT_BASES = {"b", "bit", "bits", "bps", "b/s", "bit/s", "bits/s"}
+# bases written after a large SI prefix in a unit of measurement: GHz, MW, GWh, MVA, TB, Gbps, MPa, kΩ is not one (below)
+_PREFIXED_BASES = {"Hz", "W", "Wh", "VA", "A", "Ah", "V", "m", "g", "Pa", "J", "N", "Ω", "FLOPS"} | _BYTE_BASES | _BIT_BASES
+_LARGE_PREFIXES = {"M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15}
+_BINARY_PREFIXES = {"Ki": 1024., "Mi": 1024.**2, "Gi": 1024.**3, "Ti": 1024.**4}
+_CURRENCY_MAGNITUDES = {"k": 1e3, "K": 1e3, "M": 1e6, "B": 1e9}
+_CURRENCY_MAGNITUDE_RE = re.compile(r"([kKMB])\(?([^()]+?)\)?")
+
+
+def _unit_magnitude(unit: str) -> tuple[float, str] | None:
+    """(multiplier, base) of a unit that states a magnitude of its own, in which a value's magnitude suffix is then a
+    magnitude too: a large SI prefix or a binary one on a unit of measurement (GHz, MW, GB, Mbps, MiB; K for kilo
+    before bits and bytes, KB), or a magnitude letter before a currency, with or without brackets (MUSD, M USD,
+    M(USD), M（美元）, k元). None for a base unit (Hz, B, m), a unit with the small prefix k (km, kg, kW: k and M are
+    also written there for "thousand" and "million", 50k km, 5M km), and a count (MAU, users, tokens)."""
+    compact = unicodedata.normalize("NFKC", str(unit or "")).replace(" ", "")
+    # read from the spelling the facts are grouped by (GHZ, Ghz -> GHz): a group otherwise held two measures
+    compact = canonical_unit(compact) or compact
+    for prefix, mult in _BINARY_PREFIXES.items():
+        if compact.startswith(prefix) and compact[len(prefix):] in _BYTE_BASES | _BIT_BASES:
+            return mult, compact[len(prefix):]
+    head, rest = compact[:1], compact[1:]
+    if head == "K" and rest in _BYTE_BASES | _BIT_BASES:
+        return 1e3, rest
+    if head in _LARGE_PREFIXES and rest in _PREFIXED_BASES:
+        return _LARGE_PREFIXES[head], rest
+    m = _CURRENCY_MAGNITUDE_RE.fullmatch(compact)
+    if m and canonical_unit(m.group(2)) in ("USD", "CNY"):
+        return _CURRENCY_MAGNITUDES[m.group(1)], canonical_unit(m.group(2))
+    return None
+
+
+def _suffix_factor(suffix: str, unit: str) -> float | None:
+    """The factor a value with a magnitude suffix (8G, 800M, 512Mi, 50k, 3B) takes in a stated unit (C4).
+
+    In a unit that states a magnitude of its own (_unit_magnitude) the suffix is the value's own magnitude, taken into
+    the unit's: 8G in GB is 8, 100M in Mbps 100, 800M in GHz 0.8 and 1.2G in GHz 1.2 (a column keeps one measure, its
+    order stays right), 8Gi in GB 8.59, 150M in M(USD) 150. Elsewhere it scales the number as before: 2G in Hz, 5M in
+    MAU, 50k in km. T before a ton is the ton written in capitals (10T in 吨 is 10 吨, 10T tons 10 tons; tera-tons do not
+    occur). B before
+    bytes may be the byte or a billion (3B in B/s), and gives no number, so it never takes part in a comparison."""
+    mult = _SUFFIX_MAGNITUDES[suffix]
+    magnitude = _unit_magnitude(unit)
+    base = magnitude[1] if magnitude else canonical_unit(unit)
+    if suffix == "T" and (base == "t" or re.fullmatch(r"tons?", unicodedata.normalize("NFKC", str(unit or "")).strip(), re.I)):
+        return 1.0
+    if suffix == "B" and (base in _BYTE_BASES or canonical_unit(base) == "B"):
+        return None
+    if magnitude is None or (suffix.endswith("i") and base not in _BYTE_BASES | _BIT_BASES):
+        return mult
+    return mult / magnitude[0]
+
+
 def _quantity_suffix(suffix: str, unit: str = "") -> tuple[float, str] | None:
     """Validate a unit token before treating a number-prefixed string as a quantity.
 
@@ -115,13 +171,12 @@ def _quantity_suffix(suffix: str, unit: str = "") -> tuple[float, str] | None:
     """
     if not suffix:
         return 1.0, unit
-    prefixes = {"k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "B": 1e9,
-                "Ki": 1024., "Mi": 1024.**2, "Gi": 1024.**3}
-    if suffix in prefixes:
+    if suffix in _SUFFIX_MAGNITUDES:
         if unit == suffix:
             return 1.0, unit
         if unit and unit != suffix:
-            return prefixes[suffix], unit
+            factor = _suffix_factor(suffix, unit)
+            return None if factor is None else (factor, unit)
         return None
     # C/F without degree signs also occur in identifiers. A separate unit field
     # supplies measurement context; the scalar recognizer alone does not.
@@ -361,6 +416,45 @@ def _clean_value(value: Any, limit: int | None = None) -> str:
     return re.sub(r"\s+", " ", text)[:limit]
 
 
+def _numbers(value: str, lo: str, typ: str, hi: str, unit: str) -> dict[str, Any]:
+    """What a fact's value strings and unit give: the unit (a currency or unit written with the number fills an empty
+    one), its canonical form, the numbers, each field's kind, ranges and comparators."""
+    kinds: dict[str, str] = {}
+    nums: dict[str, float | None] = {}
+    ranges: dict[str, list[float]] = {}
+    cmps: dict[str, str] = {}
+    for field, text in (("value", value), ("min", lo), ("typ", typ), ("max", hi)):
+        info = classify_value(text, unit=unit)
+        nums[field] = info["num"]
+        if info.get("currency") and not unit:
+            unit = str(info["currency"])              # empty unit field and the currency written in front of the number: the currency is the unit
+        if info.get("unit") and not unit:
+            unit = str(info["unit"])
+        if info["kind"] != "empty":
+            kinds[field] = info["kind"]
+        if info["kind"] == "range":
+            ranges[field] = [info["lo"], info["hi"]]
+        if info.get("cmp"):
+            cmps[field] = str(info["cmp"])            # the comparator of "<1.3" is part of the value (Codex review F04), keep it
+    out: dict[str, Any] = {"unit": unit, "unit_canonical": canonical_unit(unit), "value_num": nums["value"],
+                           "min_num": nums["min"], "typ_num": nums["typ"], "max_num": nums["max"], "kinds": kinds}
+    if ranges:
+        out["ranges"] = ranges
+    if cmps:
+        out["cmps"] = cmps
+    return out
+
+
+def refresh_numbers(fact: dict[str, Any]) -> None:
+    """Derive a cached fact's numbers again from its own strings, as normalize_fact does. The cache keeps the numbers
+    of the code that wrote it: a fact cached before C4 kept value_num 8e9 for "8" G in GB, while the comparison, which
+    reads the strings, said 8 (Codex's review). Strings, subject and everything else stay as cached."""
+    for key in ("ranges", "cmps"):
+        fact.pop(key, None)
+    fact.update(_numbers(str(fact.get("value") or ""), str(fact.get("min") or ""), str(fact.get("typ") or ""),
+                         str(fact.get("max") or ""), str(fact.get("unit") or "")))
+
+
 def normalize_fact(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Canonical form of one fact: field trimming, condition table cleanup, number parsing; facts missing subject /
     property or without any value are dropped."""
@@ -387,34 +481,8 @@ def normalize_fact(raw: dict[str, Any]) -> dict[str, Any] | None:
                 conditions[ck] = cv
     elif isinstance(raw_conditions, str) and raw_conditions.strip():
         conditions["condition"] = _clean_value(raw_conditions)
-    kinds: dict[str, str] = {}
-    nums: dict[str, float | None] = {}
-    ranges: dict[str, list[float]] = {}
-    cmps: dict[str, str] = {}
-    for field, text in (("value", value), ("min", lo), ("typ", typ), ("max", hi)):
-        info = classify_value(text, unit=unit)
-        nums[field] = info["num"]
-        if info.get("currency") and not unit:
-            unit = str(info["currency"])              # empty unit field and the currency written in front of the number: the currency is the unit
-        if info.get("unit") and not unit:
-            unit = str(info["unit"])
-        if info["kind"] != "empty":
-            kinds[field] = info["kind"]
-        if info["kind"] == "range":
-            ranges[field] = [info["lo"], info["hi"]]
-        if info.get("cmp"):
-            cmps[field] = str(info["cmp"])            # the comparator of "<1.3" is part of the value (Codex review F04), keep it
-    out = {
-        "subject": subject, "property": prop, "symbol": symbol,
-        "value": value, "min": lo, "typ": typ, "max": hi, "unit": unit, "unit_canonical": canonical_unit(unit),
-        "value_num": nums["value"], "min_num": nums["min"], "typ_num": nums["typ"], "max_num": nums["max"],
-        "kinds": kinds,
-        "conditions": conditions, "note": note,
-    }
-    if ranges:
-        out["ranges"] = ranges
-    if cmps:
-        out["cmps"] = cmps
+    out = {"subject": subject, "property": prop, "symbol": symbol, "value": value, "min": lo, "typ": typ, "max": hi,
+           "unit": unit, **_numbers(value, lo, typ, hi, unit), "conditions": conditions, "note": note}
     # 模型偶尔把这两个字段写成列表 / 对象。不可哈希的值直接做集合成员判断会抛 TypeError,整个单元算失败;而这条回复是
     # 合法 JSON、已经进了响应缓存,重试读到的还是它,事实阶段永远过不去。按「不认识的值」处理,与写了别的字符串时相同。
     origin, kind = raw.get("subject_origin"), raw.get("fact_kind")
@@ -576,6 +644,32 @@ def mark_ambiguous_source(fact: dict[str, Any], glued: list[str]) -> bool:
     return hit
 
 
+def merge_same_id(facts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """One fact per id. The id is the unit and the fact's own content (fact_id), so two facts with one id are one
+    statement read twice: a dependency listed twice in requirements.txt, a model answer repeating a line. The first
+    stays and takes the other's evidence. Two rows with one id became one point in the vector store, and the point
+    count check failed every build of such a library (A5). Returns the facts and how many were merged."""
+    seen: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    merged = 0
+    for fact in facts:
+        fid = str(fact.get("id") or "")
+        previous = seen.get(fid) if fid else None
+        if previous is None:
+            out.append(fact)
+            if fid:
+                seen[fid] = fact
+            continue
+        if fact.get("point_ids"):
+            previous["point_ids"] = list(dict.fromkeys([*(previous.get("point_ids") or []), *fact["point_ids"]]))
+        units = [u for u in dict.fromkeys([*previous.get("evidence_unit_ids", [previous.get("unit_id")]),
+                                           *fact.get("evidence_unit_ids", [fact.get("unit_id")])]) if u]
+        if len(units) > 1:
+            previous["evidence_unit_ids"] = units
+        merged += 1
+    return out, merged
+
+
 def fact_id(unit_id: str, fact: dict[str, Any]) -> str:
     # The unit is part of the identity too: two facts identical except for the unit (10 ns / 10 ms) used to
     # collide on one ID, and the later one was dropped as a duplicate (Codex review F08)
@@ -701,16 +795,18 @@ def retain_source_time(fact: dict[str, Any], unit: Unit) -> None:
 
 def render_facts_prompt(unit: Unit, *, document: str, subjects: Iterable[str], max_facts: int = FACTS_MAX_PER_UNIT,
                         axis: str = "", narrative: bool = False) -> str:
-    """表格 / 列表单元用 FACTS_PROMPT;narrative=True(按日期组织的资料里的叙述段)用 NARRATIVE_FACTS_PROMPT。
+    """表格 / 列表单元用 FACTS_PROMPT;narrative=True(叙述段,每个库都有)用 NARRATIVE_FACTS_PROMPT。
     两段提示词都带文档日期:相对日期、缺年份的日期按它换算。"""
-    from .temporal import axis_value_kind
-
     from .time_context import prompt_context
 
     subject_text = ", ".join(str(s) for s in subjects if str(s).strip()) or "(unknown)"
-    axis_value = axis or getattr(unit, "axis", "") or ""
-    doc_date = str(getattr(unit, "doc_date", "") or "") or (axis_value if axis_value_kind(axis_value) == "date" else "")
-    doc_version = axis_value if axis_value_kind(axis_value) == "version" else ""
+    axis_value = str(axis or getattr(unit, "axis", "") or "")
+    # The document date comes from the date detector only (unit.doc_date, set for every unit of a build); the axis value
+    # is the document's version when it is not that date. A version library writes its version there, and a version
+    # such as 2024.10 or 2025 has the shape of a date: read by its shape it became the document date (2026-11-27,
+    # before narrative facts reach version libraries)
+    doc_date = str(getattr(unit, "doc_date", "") or "")
+    doc_version = axis_value if axis_value and axis_value != doc_date else ""
     if narrative:
         rendered = prompts.NARRATIVE_FACTS_PROMPT.format(
             document=document or unit.rel_path or "(unknown)", section=unit.section_label,
@@ -735,8 +831,8 @@ NARRATIVE_FACTS_MIN_TOKENS = 40
 
 
 def wants_narrative_facts(unit: Unit, kind: str | None = None) -> bool:
-    """按日期组织的资料(画像 axis = date)里,不走表格事实抽取的叙述段也抽一遍状态事实:负责人、进度、截止日期、
-    决定、叙述里给出的数值。样板与罗列不抽,太短的段不抽。是否开由调用方按画像判。"""
+    """抽取叙述中的状态、责任人、期限、数值和参考值。所有知识库共用单元级判断，
+    跳过样板、清单、过短段落及已由表格抽取覆盖的单元。"""
     effective = kind or unit.kind or "body"
     if effective in ("boilerplate", "listing"):
         return False
@@ -753,7 +849,9 @@ SUBJECT_CANDIDATES_VERSION = "subjects-v3-local-evidence"
 def facts_fingerprint(spec: LLMSpec) -> str:
     # Unchanged prompts retain their extraction cache. Time provenance and IDs
     # are recomputed for both cached and fresh rows before linking the graph.
-    raw = "|".join(["facts-v8", SUBJECT_CANDIDATES_VERSION, spec.model_id, spec.protocol, facts_prompt_hash(), str(FACTS_MAX_PER_UNIT)])
+    # facts-v9: narrative units in every knowledge base, the narrative prompt for documents with or without a date,
+    # the document date never taken from a version
+    raw = "|".join(["facts-v9", SUBJECT_CANDIDATES_VERSION, spec.model_id, spec.protocol, facts_prompt_hash(), str(FACTS_MAX_PER_UNIT)])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -761,6 +859,12 @@ def facts_response_ok(text: str) -> bool:
     """For ChatClient.chat(validate=…): a response is acceptable only if a facts list can be parsed from it
     (complete, or truncated but recoverable)."""
     return parse_facts_response(text)["malformed"] == 0
+
+
+def facts_response_complete(text: str) -> bool:
+    """For ChatClient.chat(complete=…): a facts JSON cut off inside its list is used for this round's recovery
+    but never cached, whatever finish_reason the provider gave (landing review 2026-11-26)."""
+    return not parse_facts_response(text)["truncated"]
 
 
 def recover_observation_date(fact: dict[str, Any], source_text: str) -> None:
@@ -804,13 +908,29 @@ class FactExtractor:
     def fingerprint(self) -> str:
         return facts_fingerprint(self.client.spec)
 
+    def _ask(self, prompt: str, max_tokens: int) -> dict[str, Any]:
+        """One request of the unit (first call, doubled budget or a half): parsed facts, truncated when either the
+        parser or the provider says the reply was cut off. The provider's signal counts on its own: a reply cut off
+        by max_tokens that happens to be closed JSON ({"facts": []}) is not a unit without facts (landing review
+        2026-11-26: such a reply used to publish and be reused as complete)."""
+        meta: dict[str, Any] = {}
+        response = self.client.chat([{"role": "user", "content": prompt}], max_tokens=max_tokens,
+                                    validate=facts_response_ok, complete=facts_response_complete,
+                                    correction=FACTS_FORMAT_CORRECTION, meta=meta)
+        parsed = parse_facts_response(response)
+        if meta.get("truncated"):
+            parsed["truncated"] = True
+        return parsed
+
     def extract(self, unit: Unit, *, document: str = "", subjects: Iterable[str] = (), axis: str = "",
                 narrative: bool = False) -> FactResult:
         from .tables import fact_request_parts
         parts = fact_request_parts(unit, self.max_facts) if not narrative else []
         if parts:
-            results = [self.extract(replace(unit, text=part), document=document, subjects=subjects, axis=axis)
-                       for part in parts]
+            results = []
+            for part in parts:
+                results.append(self.extract(replace(unit, text=part), document=document, subjects=subjects, axis=axis))
+                failures.bank(facts=len(results[-1].facts))
             facts = {f["id"]: f for r in results for f in r.facts}
             stats = {k: sum(r.stats.get(k, 0) for r in results) for k in {k for r in results for k in r.stats}}
             stats.update(facts=len(facts), split=sum(r.stats.get("split", 0) for r in results) + len(parts) - 1)
@@ -819,20 +939,23 @@ class FactExtractor:
                                      narrative=narrative)
         # 不是合格 JSON 的响应:客户端带纠正提示再要一次,仍不合格就抛 LLMMalformedResponse ——
         # 调用方把这个单元记成失败,不落 graph_facts、不进响应缓存(Codex 审查 F03)
-        response = self.client.chat([{"role": "user", "content": prompt}], max_tokens=self.max_tokens,
-                                    validate=facts_response_ok, correction=FACTS_FORMAT_CORRECTION)
-        parsed = parse_facts_response(response)
+        # the first call of a part after the first one is not the unit's first call: an earlier part has returned
+        failures.step("next_part" if failures.calls_returned() else "first_call")
+        parsed = self._ask(prompt, self.max_tokens)
+        failures.returned()
+        failures.pending(facts=len(parsed["facts"]))
         calls = 1
         split = 0
         if parsed["truncated"]:
             # Cut off by max_tokens: ask again at twice the budget; if still truncated keep the recovered part and
             # record truncated
-            bigger = self.client.chat([{"role": "user", "content": prompt}], max_tokens=self.max_tokens * 2,
-                                      validate=facts_response_ok, correction=FACTS_FORMAT_CORRECTION)
+            failures.step("retry_doubled")
+            again = self._ask(prompt, self.max_tokens * 2)
+            failures.returned()
             calls += 1
-            again = parse_facts_response(bigger)
             if not again["truncated"] or len(again["facts"]) > len(parsed["facts"]):
                 parsed = again
+            failures.pending(facts=len(parsed["facts"]))
         if parsed["truncated"]:
             # Incomplete both times: split the unit in half, extract each and merge the facts (Codex review F10).
             # Still truncated is recorded as partial: the build completes as usual, but this unit shows as "facts
@@ -845,13 +968,18 @@ class FactExtractor:
                     sub = replace(unit, text=part)
                     sub_prompt = render_facts_prompt(sub, document=document, subjects=subjects, max_facts=self.max_facts, axis=axis,
                                                      narrative=narrative)
-                    got = parse_facts_response(self.client.chat([{"role": "user", "content": sub_prompt}], max_tokens=self.max_tokens * 2,
-                                                                validate=facts_response_ok, correction=FACTS_FORMAT_CORRECTION))
+                    failures.step("split_half")
+                    got = self._ask(sub_prompt, self.max_tokens * 2)
+                    failures.returned()
+                    failures.piece(facts=len(got["facts"]))
                     calls += 1
                     merged.extend(got["facts"])
                     still = still or bool(got["truncated"])
                 parsed = {"facts": merged, "malformed": parsed["malformed"], "truncated": still}
+                failures.pending(facts=len(merged))
+                failures.pieces_merged()
                 split = 1
+        failures.step("postprocess")
         capped = False
         raw_facts, malformed = parsed["facts"], parsed["malformed"]
         facts: list[dict[str, Any]] = []
@@ -887,6 +1015,7 @@ class FactExtractor:
                 fact["source_kind"] = "narrative"
             facts.append(fact)
         partial = int(bool(parsed["truncated"]) or capped)
+        failures.pending()       # merged into facts; a part's facts are banked by the caller
         return FactResult(unit_id=unit.unit_id, facts=facts, calls=calls,
                           stats={"facts": len(facts), "dropped": dropped, "malformed_json": malformed, "raw": len(raw_facts),
                                  "ambiguous": ambiguous, "evidence_conflicts": conflicted,
@@ -1065,9 +1194,21 @@ class HeadingTopics:
                     self.wide.setdefault(scope, {}).setdefault(canon[0], []).append((canon, title))
 
     def topic(self, unit: Unit) -> str:
+        if not unit.section_path and len(unit.extra_sections or []) > 1:
+            # A unit with no lead section (it starts with a chunk spanning sibling chapters, or one outside any
+            # section) has no first chapter: the first one listed is not the owner of the whole block. A topic only
+            # when the chapters that name something all name the same thing; different subjects leave it without one
+            found = {self._named(unit, [s for s in reversed(_HEADING_SPLIT_RE.split(str(extra))) if s.strip()])
+                     for extra in unit.extra_sections}
+            found.discard("")
+            return found.pop() if len(found) == 1 else ""
         levels = [s for s in reversed(unit.section_path) if str(s).strip()]
         for extra in unit.extra_sections or []:
             levels += [s for s in reversed(_HEADING_SPLIT_RE.split(str(extra))) if s.strip()]
+        return self._named(unit, levels)
+
+    def _named(self, unit: Unit, levels: list[str]) -> str:
+        """The thing the nearest level that names one names (longest name on that level); "" when none does."""
         scopes = ("", str(unit.doc_id))
         for level in levels:
             canon, low = _path_canon(level), _heading_lower(level)
@@ -1101,25 +1242,12 @@ def _type_rank(e: dict[str, Any], priority: dict[str, int]) -> int:
 
 # ── Re-homing measurement facts: a table row may name a metric or a report instead
 # of the subject that owns the measured value. Use document evidence to resolve it. ──
-_GENERIC_PROPERTY_WORDS = {"测量结果", "检查结果", "检测结果", "检验结果", "结果", "值", "数值", "测定值", "参数", "指标",
-                           "measurement", "measured value", "value", "result", "reading", "level"}
 _FLAG_SUFFIX_RE = re.compile(
     r"(?:增高|偏高|升高|过高|降低|偏低|减低|下降|过低|异常|阳性|阴性|超标|"
     r"\s+(?:elevated|increased|raised|high|decreased|reduced|low|abnormal|positive|negative))\s*$", re.IGNORECASE)
 _FLAG_SYMBOL = {"增高": "↑", "偏高": "↑", "升高": "↑", "过高": "↑", "超标": "↑", "elevated": "↑", "increased": "↑", "raised": "↑", "high": "↑",
                 "降低": "↓", "偏低": "↓", "减低": "↓", "下降": "↓", "过低": "↓", "decreased": "↓", "reduced": "↓", "low": "↓"}
 _PERIOD_KEY_RE = re.compile(r"年份|年度|日期|时间|期间|date|year|period|time", re.IGNORECASE)
-
-
-def _entity_lookup(entities: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
-    out: dict[tuple[str, str], dict[str, Any]] = {}
-    for e in entities:
-        scope = str(e.get("scope") or "")
-        for n in [str(e.get("title") or "")] + [str(a) for a in (e.get("aliases") or [])]:
-            n = n.casefold().strip()
-            if n:
-                out.setdefault((scope, n), e)
-    return out
 
 
 _NUMBERED_NAME_RE = re.compile(r"\d{4,}")
@@ -1218,22 +1346,6 @@ def profile_subject_by_doc(entities: list[dict[str, Any]], subject_types: Iterab
                            documents: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """The profile subject entity of each document (basis: see subject_evidence_by_doc)."""
     return {doc: e for doc, (e, _) in subject_evidence_by_doc(entities, subject_types, documents).items()}
-
-
-def _document_own_entity(ent: dict[str, Any]) -> bool:
-    """Whether this entity "belongs to this one document only and is a subject in its own right": a global type
-    (not a document-scoped component like part / property) that appears in this one document only, as checkup
-    numbers, issuer names and numbered subjects do. When path / series evidence assigns a document to the profile
-    subject, only the facts under such an entity move over as a whole. Facts under cross-document global entities
-    (the products and competitors in a feature comparison table) and document-scoped components (a product's
-    modules, features) are their own and stay put. 2026-09-12 evaluation: matching a top-level directory
-    to a shared parent entity incorrectly reassigned all 26k facts to that entity."""
-    return not ent.get("scope") and len(ent.get("doc_ids") or []) <= 1
-
-
-def is_measurement(fact: dict[str, Any]) -> bool:
-    return (fact.get("value_num") is not None or fact.get("min_num") is not None or fact.get("max_num") is not None
-            or bool(str(fact.get("flag") or "").strip()) or bool(fact.get("ref_min") or fact.get("ref_max")) or bool(fact.get("unit")))
 
 
 def _is_quantity(fact: dict[str, Any]) -> bool:

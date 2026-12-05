@@ -112,3 +112,26 @@ def test_shared_subjects_cannot_consume_another_librarys_result_quota():
     assert len(hits) == 6 and stats["kb_quota_filled"]["library_b"] == 0
     hits, _ = select_hits(rows, 1, kb_keys=["library_a", "library_b"], mmr_lambda=None)
     assert len(hits) == 1
+
+
+def test_the_eval_tool_reads_gold_through_the_published_chunk_view():
+    """service.runtime() returns the storage object. The fix round first unwrapped its Qdrant client, which also
+    accepted points the ledger never published; the landing review (2026-11-26) moved the check to store.chunks,
+    the view search reads. The two-backend regression is in test_graph_landing_review."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from kb_search import evalset
+
+    seen = []
+
+    def payloads(collection, ids, **kw):
+        seen.append(collection)
+        return {i: {} for i in ids if i == "p1"}
+
+    storage = SimpleNamespace(chunks=SimpleNamespace(payloads=payloads))
+    settings = SimpleNamespace(sources={"kb_x": SimpleNamespace(collection="kb_x")})
+    with mock.patch("kb_search.service.runtime", return_value=(settings, None, storage)):
+        active = evalset._active_points(["kb_x"])
+        assert active({"kbs": ["kb_x"]}, ["p1", "p2"]) == {"p1"} and seen == ["kb_x"]
+    assert not hasattr(evalset, "_vector_client")

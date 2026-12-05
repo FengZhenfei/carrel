@@ -5,7 +5,7 @@ from pathlib import Path
 from ..headings import recoverable_chapter_lines
 from ..models import ParsedBlock
 from .common import HeadingResolver, SectionTracker, bbox, caption_of, clean_heading_text, footnote_of, heading_level, item_text, label_of, markdown_to_blocks, page_idx
-from .mineru_pdf import MinerUServiceError, resolve_image_path, save_mineru_images
+from .mineru_pdf import MinerUServiceError, missing_picture_file, resolve_image_path, save_mineru_images, unread_picture
 from .service_clients import call_mineru_sync, extract_content_list, extract_images, extract_markdown, mineru_parser_profile
 
 def mineru_docx_blocks(
@@ -14,7 +14,10 @@ def mineru_docx_blocks(
     path: Path,
     cache_dir: Path,
     timeout: int = 43200,
+    unread_pictures: list[ParsedBlock] | None = None,
 ) -> list[ParsedBlock]:
+    """unread_pictures, when given, receives one block for every picture the recogniser named without delivering
+    its file (mineru_pdf.unread_picture). They are not part of the returned sequence."""
     out_json = cache_dir / "mineru" / "docx-result.json"
     out_md = cache_dir / "mineru" / "docx-result.md"
     try:
@@ -72,7 +75,14 @@ def mineru_docx_blocks(
         footnote = footnote_of(item)
         if footnote:
             text = f"{text}\nFOOTNOTE: {footnote}".strip()
-        if not text and not image_path:
+        # A picture whose file did not come with the result: reported once, on the side; its caption is kept in a
+        # picture block without a file, and with neither caption nor text the item is dropped as before
+        # (mineru_pdf.missing_picture_file)
+        unread = missing_picture_file(item, raw_type, image_path)
+        if unread and unread_pictures is not None:
+            unread_pictures.append(unread_picture(item, raw_type, unread, doc_type="docx", number=len(unread_pictures) + 1,
+                                                  parser_profile=mineru_parser_profile(payload, "mineru-3.4.4-docx-v1")))
+        if not text and not image_path and not (unread and caption_of(item)):
             continue
 
         latex = None

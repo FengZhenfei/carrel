@@ -31,6 +31,7 @@ _UNIT_ALIASES = {
     "g/l": "g/L", "u/l": "U/L", "iu/l": "IU/L", "miu/ml": "mIU/mL", "ng/ml": "ng/mL", "pg/ml": "pg/mL", "10^9/l": "10^9/L",
     "×10^9/l": "10^9/L", "x10^9/l": "10^9/L", "×10~9/l": "10^9/L", "10^12/l": "10^12/L", "×10^12/l": "10^12/L", "×10~12/l": "10^12/L",
     "fl": "fL", "pg": "pg", "%": "%", "百分比": "%", "次/分": "bpm", "bpm": "bpm", "次/min": "bpm", "元": "CNY", "人民币": "CNY", "usd": "USD", "$": "USD",
+    "美元": "USD", "吨": "t", "公吨": "t", "tonne": "t", "tonnes": "t",      # ton(s) alone may be a short or long ton
 }
 
 

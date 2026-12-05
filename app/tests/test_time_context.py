@@ -406,3 +406,72 @@ def test_local_date_does_not_let_invalid_provenance_through(bad):
     raw = {**row, "time_source_id": contexts[0]["id"], "time_source_quote": quote, **bad}
     apply_time_context(row, raw, NS(time_contexts=contexts, text=quote))
     assert row["observed_at"] == "2030-07-31" and not row.get("time_source")
+
+
+# ── statements broken by a line, and abbreviations in them (fix round, batch-1 v4 item 8) ──
+
+@pytest.mark.parametrize("text,dates", [
+    ("本节数据截至2024年\n3月31日。其他内容。", ["2024-03-31"]),               # a line break inside the date
+    ("本报告数据截至\n2024年3月31日", ["2024-03-31"]),
+    ("In this section, all figures are as of Dec. 31, 2023.", ["2023-12-31"]),   # was cut at "Dec."
+    ("In this section, figures for the U.S. market are as of Dec. 31, 2023.", ["2023-12-31"]),   # and at "U."
+    ("In this section, figures are as of Dec.\n31, 2023. Then more.", ["2023-12-31"]),
+    ("本节数据截至2024年\n# 下一节\n3月31日", ["2024"]),                         # a heading is not run on into
+    ("本节数据截至2024年\n- 3月31日的数据", ["2024"]),                            # nor a list item
+])
+def test_a_statement_is_read_whole(text, dates):
+    from kb_pipeline.graph.time_context import _statement_text
+    (record,) = chunk_contexts([chunk(0, text)])["c0"]
+    assert record["dates"] == dates
+    assert len(_statement_text(text)) == len(text)          # offsets into the text hold
+
+
+def test_a_sentence_ended_by_a_number_does_not_run_on_into_the_next_line():
+    """A full stop after a number is no sentence break inside a line (3.5); at the line's end it is: the English
+    statement ending in "2024." once took the next line's statement into it (found by the batch-1 time-scope fuzzer)."""
+    text = "In this section, amounts are as of March 31, 2024.\n本报告数据截至2024年12月31日。"
+    hints = chunk_contexts([chunk(0, text, ("Report", "A")), chunk(1, "正文。", ("Report", "B"))])
+    assert [r["dates"] for r in hints["c0"]] == [["2024-03-31"]]          # the section's own statement
+    assert [r["dates"] for r in hints["c1"]] == [["2024-12-31"]]          # the report's, read on its own
+
+
+def test_a_statement_broken_by_a_line_is_placed_in_its_own_section():
+    """A chunk covering two sections places a statement by the heading lines in its text; read whole, the broken
+    statement is found as one sentence there too, in the later section."""
+    first = chunk(0, "甲\n正文一。", ("Doc", "甲"))
+    mixed = ChunkRef(point_id="p1", chunk_uid="c1", doc_id="doc", content_version="v1", chunk_index=1, block_id="b1",
+                     block_type="paragraph", section_path=[], text="正文二。\n乙\n本节数据截至2024年\n3月31日。\n正文三。",
+                     n_tokens=100, rel_path="report.md", filename="report.md",
+                     section_paths=[["Doc", "甲"], ["Doc", "乙"]])
+    after = chunk(2, "正文四。", ("Doc", "乙"))
+    hints = chunk_contexts([first, mixed, after])
+    assert hints["c0"] == []
+    assert [r["dates"] for r in hints["c2"]] == [["2024-03-31"]]
+
+
+@pytest.mark.parametrize("text,expected", [
+    # the chunker puts sentences on lines of their own (and splits at ；): a statement is not joined with the next
+    # sentence when no date is cut in two by the break (an independent review of the first version)
+    ("All amounts in this report are as of the balance sheet date.\n2023 was a record year for the group.", []),
+    ("In this section, all amounts are as of the balance sheet date.\n2023 comparatives are shown in brackets.", []),
+    ("In this section, amounts are as of December 31, 2024 in U.S. dollars.\n2023 comparatives are restated.",
+     [("section", ["2024-12-31"])]),
+    ("本节数据截至2024年6月30日；\n上年同期数据截至2023年6月30日。", [("section", ["2024-06-30"])]),
+    ("本节数据截至2024年3月31日\n新规定自2024年7月1日起生效，原有条款同时废止。", [("section", ["2024-03-31"])]),
+    ("本节统计期间为2023年\n2024年数据将在下一期公报中发布。", [("section", ["2023"])]),
+    ("本报告数据截至2024年12月31日\n编制单位：某公司\n发布日期：2025年3月1日", [("document", ["2024-12-31"])]),
+    ("本章介绍公司的主要风险及应对措施\n公司的信用风险敞口截至2024年12月31日为30亿元。", []),
+    ("In this section we describe the sample\nThe panel covers 1,200 firms as of June 2021.", []),
+    # one capital with a full stop ends a sentence, so the statement after it is still its own
+    ("Details are given in Appendix A. In this section, all figures are as of December 31, 2023.",
+     [("section", ["2023-12-31"])]),
+    ("详见附录A. 本节数据截至2024年3月31日。", [("section", ["2024-03-31"])]),
+    # a declaration word ending the line goes on only into a line that opens with its date (Codex's review: the
+    # review date of the next sentence became the document's time)
+    ("本报告数据截至\n尚未确定，下一次复核为2024年3月31日。", []),
+    ("本报告数据截至\n**2024年3月31日**。", [("document", ["2024-03-31"])]),
+    ("All figures in this report are as of\nthe date of the audit, scheduled for March 31, 2024.", []),
+])
+def test_a_statement_does_not_take_in_the_next_sentence(text, expected):
+    records = chunk_contexts([chunk(0, text)])["c0"]
+    assert [(r["scope"], r["dates"]) for r in records if r["kind"] != "calendar"] == expected

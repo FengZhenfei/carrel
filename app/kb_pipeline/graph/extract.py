@@ -19,9 +19,9 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import prompts
+from . import failures, prompts
 from .quality import relation_qualifier, relation_semantics
-from .time_context import prompt_context, apply_time_context, time_fields
+from .time_context import extraction_context, apply_time_context, time_fields
 from .tabletext import expand_wide_tables
 from .llm import ChatClient, LLMSpec
 from .units import UNIT_KINDS, Unit
@@ -117,6 +117,10 @@ class ExtractionSchema:
 
     def predicate_lookup(self) -> dict[str, str]:
         return {normalize_predicate(n): n for n in self.predicate_names}
+
+    def hard_predicates(self) -> set[str]:
+        """Predicates whose endpoint constraint is hard: an edge outside it is left out of the graph."""
+        return {normalize_predicate(str(p.get("name") or "")) for p in self.predicates if p.get("hard")}
 
     def allowed_ends(self) -> dict[str, tuple[set[str], set[str]]]:
         out: dict[str, tuple[set[str], set[str]]] = {}
@@ -219,27 +223,37 @@ def entity_key(name: str) -> str:
 # are not entity names. The gate checks form rather than topic. ──
 _NAME_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _NAME_WORD_RE = re.compile(r"[\w\u4e00-\u9fff]")
-_CODE_STMT_RE = re.compile(r"^(select|insert|update|delete|create|alter|drop|with)\b", re.IGNORECASE)
+# A code statement needs the shape of one (F7): "Create ML", "Update Manager", "Select Committee" or "Delete key" are
+# names; the first word alone used to reject them
+_CODE_STMT_RE = re.compile(
+    r"^(?:select\b.+\bfrom\b|insert\s+into\b|update\s+\S+\s+set\b|delete\s+from\b"
+    r"|(?:create|alter|drop)\s+(?:or\s+replace\s+)?(?:temporary\s+|temp\s+)?"
+    r"(?:table|index|view|database|schema|function|procedure|trigger|sequence)\b"
+    r"|with\s+(?:recursive\s+)?\w+\s+as\s*\()", re.IGNORECASE | re.DOTALL)
+# F7: a document's name is its title, which can be long and can be a question ("What Makes a Good Agent? A Survey")
+DOCUMENT_NAME_MAX = 200
 _LATEX_WORD_RE = re.compile(r"\b(langle|rangle|frac|sqrt|hat|dagger|sum|int|partial|prime|nabla|varepsilon)\b")
 _SHORT_CALL_RE = re.compile(r"^[A-Za-z]{1,8}\([a-z0-9,\s]{1,3}\)$")
 
 
-def entity_name_ok(name: str) -> bool:
+def entity_name_ok(name: str, *, document: bool = False) -> bool:
     """Whether a name can be an entity: domain-independent, looks at form only. Rejects equations / formula
     fragments, code statements, half sentences ending in punctuation, questions, pure symbols and over-long
     strings; single Chinese characters (liver, spleen) and single letters (variable names) pass -- single-letter /
-    symbol names are handled by entity resolution per document scope and are not merged across documents."""
+    symbol names are handled by entity resolution per document scope and are not merged across documents.
+    document: the name of a document-type entity (upper class document) is its title, which may run past 60
+    characters and may be a question (F7); the other checks hold."""
     text = normalize_name(name)
-    if not text or len(text) > 60:
+    if not text or len(text) > (DOCUMENT_NAME_MAX if document else 60):
         return False
     if not _NAME_WORD_RE.search(text):
         return False                                   # pure symbols / punctuation
     if "=" in text or ";" in text:
         return False                                   # equations, assignments, statements
-    if text[-1] in ",，、:：?？!！" or text.endswith("...") or text.endswith("…"):
-        return False                                   # half sentence / question / truncated
-    if "?" in text or "？" in text:
-        return False
+    if text[-1] in ",，、:：!！" or text.endswith("...") or text.endswith("…"):
+        return False                                   # half sentence / truncated
+    if not document and ("?" in text or "？" in text):
+        return False                                   # a question
     if _CODE_STMT_RE.match(text):
         return False
     if text.startswith("(") and text.endswith(")"):
@@ -431,22 +445,34 @@ _EXTRACTION_NUDGE = ("Your previous reply was not in the required record format.
                      "reply with " + prompts.COMPLETION_DELIMITER + " only.")
 
 
-def extraction_response_ok(text: str) -> bool:
+def extraction_response_ok(text: str, schema: "ExtractionSchema | None" = None) -> bool:
     """For ChatClient.chat(validate=...) (final review F09): a response must either contain at least one well-formed
     record (entity / relation / unit classification) or state "nothing to extract" with the completion delimiter
     alone. Plain prose or nothing but malformed records fails -- such responses used to be parsed as zero
-    entities, cached as successes, and hit forever after."""
+    entities, cached as successes, and hit forever after. With the unit's schema the check knows document types,
+    whose titles pass the name gate (F7), and a relation to a title typed in another reply of the unit counts."""
     body = str(text or "")
-    ents, rels, stats = parse_records(body)
+    ents, rels, stats = parse_records(body, schema, invert=False)
     if ents or rels or stats.get("unit_kind"):
         return True
     return prompts.COMPLETION_DELIMITER in body and stats["records"] == 0
 
 
-def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
-    """Parse one model output into (entities, relations, stats). No merging across records."""
+# a strength as the model writes it: 8, 0.8, 8/10, 8 (strong), high
+_STRENGTH_LIKE_RE = re.compile(r"^\s*(?:-?\d+(?:\.\d+)?(?:\s*/\s*\d+)?(?:\s*\(.*\))?|high|medium|low|strong|weak)\s*$", re.I)
+
+
+def parse_records(text: str, schema: ExtractionSchema | None = None, *,
+                  invert: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Parse one model output into (entities, relations, stats). No merging across records.
+    invert=False: inverse predicates (follows, caused_by ...) are not decided here but marked "_inverse", for a
+    caller that decides them once a unit's every reply is read (GraphExtractor: a gleaning reply often relates
+    entities typed in the first reply). The same goes for a relation whose end passes the name check only as a
+    document title (F7): it stands only when that end is a document-type entity of the unit, which can be typed
+    after the relation or in another reply; it is marked "_document_ends" and decided by resolve_document_ends."""
     entities: list[dict[str, Any]] = []
     relations: list[dict[str, Any]] = []
+    inversions: list[tuple[dict[str, Any], str]] = []
     stats = {"records": 0, "malformed": 0, "unknown_types": 0, "unknown_predicates": 0}
     types = schema.type_lookup() if schema else {}
     predicates = schema.predicate_lookup() if schema else {}
@@ -460,6 +486,9 @@ def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[li
         if kind == "unit":
             value = fields[1].strip().strip("\"'“”‘’").lower()
             stats["unit_kind"] = value if value in UNIT_KINDS else "body"   # type: ignore[assignment]
+            # whether the reply named a valid kind: an unreadable value is read as body, which must not overturn a
+            # structural call (R2)
+            stats["unit_kind_explicit"] = int(value in UNIT_KINDS)
             continue
         if kind == "entity":
             if len(fields) < 4:
@@ -470,13 +499,14 @@ def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[li
             if not name:
                 stats["malformed"] += 1
                 continue
-            if not entity_name_ok(name):
+            canonical = types.get(raw_type.casefold()) if types else raw_type
+            known = canonical is not None
+            canonical = canonical if known else raw_type.lower()
+            if not entity_name_ok(name, document=bool(schema) and known and _is_document_type(schema, canonical)):
                 stats["bad_names"] = int(stats.get("bad_names", 0)) + 1
                 continue
-            canonical = types.get(raw_type.casefold()) if types else raw_type
-            if canonical is None:
+            if not known:
                 stats["unknown_types"] += 1
-                canonical = raw_type.lower()
             rest = fields[3:]
             kind_value = ""
             if len(rest) >= 2 and rest[-1].strip().strip("\"'“”‘’").lower() in ENTITY_KINDS:
@@ -493,7 +523,8 @@ def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[li
             source = normalize_name(fields[1])
             target = normalize_name(fields[2])
             metadata: dict[str, Any] = {}
-            if fields[-1].lstrip().startswith("{"):
+            carries_metadata = fields[-1].lstrip().startswith("{")
+            if carries_metadata:
                 try:
                     metadata = json.loads(fields[-1])
                     if not isinstance(metadata, dict):
@@ -520,7 +551,24 @@ def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[li
             if not source or not target:
                 stats["malformed"] += 1
                 continue
-            if not entity_name_ok(source) or not entity_name_ok(target):
+            # B9: judged by the record's structure. A record whose target is missing has slid one field: the predicate
+            # stands in the target's place, the description in the predicate's and the strength in the description's.
+            # All three together count: a known predicate in the target slot, no predicate in the predicate slot, and
+            # a strength right after it. A target that merely shares a predicate's name has its predicate and then its
+            # description after it, even when that predicate is a phrase the schema lacks (is the maker of); the old
+            # format without a predicate slot (five fields, no metadata) has its description there by design. Names
+            # holding <| or |> are names (<|endoftext|>, R's |> pipe). Strength and period are read leniently as before
+            # (8/10, high, a period without a strength). An uncaught slid record is dropped at merge (its target is
+            # no entity), so what this decides is the count and whether a reply of nothing else is asked again
+            third = normalize_predicate(fields[3])
+            slid = (bool(predicates) and (carries_metadata or len(fields) >= 6) and len(fields) >= 5
+                    and normalize_predicate(fields[2]) in predicates and third not in predicates
+                    and third != prompts.DEFAULT_PREDICATE and bool(_STRENGTH_LIKE_RE.match(fields[4])))
+            if slid:
+                stats["malformed"] += 1
+                continue
+            document_ends = [n for n in (source, target) if not entity_name_ok(n)]
+            if any(not entity_name_ok(n, document=True) for n in document_ends):
                 stats["bad_names"] = int(stats.get("bad_names", 0)) + 1
                 continue
             predicate = normalize_predicate(predicate_raw)
@@ -536,20 +584,85 @@ def parse_records(text: str, schema: ExtractionSchema | None = None) -> tuple[li
             from ..ontology import INVERSE_PREDICATES
 
             inverse = INVERSE_PREDICATES.get(normalize_predicate(predicate_raw))
-            if inverse and (not predicates or inverse in predicates):
-                # follows(A, B) = precedes(B, A):事件关系只留一个方向
-                source, target, predicate = target, source, inverse
-            relations.append({
+            row = {
                 "source": source, "target": target, "predicate": predicate,
                 "predicate_raw": normalize_predicate(predicate_raw),
                 "description": description, "strength": _strength(strength),
                 **relation_semantics(metadata),
                 **{k: metadata[k] for k in ("observed_at", "period_text", "time_source_id", "time_source_quote") if metadata.get(k)},
                 "valid_from": valid_from, "valid_until": valid_until,
-            })
+            }
+            if inverse and (not predicates or inverse in predicates):
+                inversions.append((row, inverse))         # decided once the reply's entity records are all read
+            if document_ends:
+                row["_document_ends"] = document_ends     # only a document's title may be named like this (F7)
+            relations.append(row)
         else:
             stats["malformed"] += 1
+    if invert:
+        relations = resolve_document_ends(relations, entities, schema, stats)
+    if inversions and invert:
+        _invert_supported(inversions, entities, schema, stats)
+    elif inversions:
+        for row, inverse in inversions:
+            row["_inverse"] = inverse
     return entities, relations, stats
+
+
+def _is_document_type(schema: "ExtractionSchema", type_name: str) -> bool:
+    return "document" in schema.type_path(type_name)
+
+
+def resolve_document_ends(relations: list[dict[str, Any]], entities: list[dict[str, Any]], schema: "ExtractionSchema | None",
+                          stats: dict[str, Any]) -> list[dict[str, Any]]:
+    """Decide the relations marked "_document_ends" (F7): an end named like a title (long, a question) stands only when
+    an entity of the unit with that name is of a document type; otherwise the relation goes, counted in bad_names."""
+    documents = {entity_key(e["name"]) for e in entities if schema is not None and _is_document_type(schema, e["type"])}
+    kept = []
+    for row in relations:
+        ends = row.pop("_document_ends", None)
+        if ends and not all(entity_key(n) in documents for n in ends):
+            stats["bad_names"] = int(stats.get("bad_names", 0)) + 1
+            continue
+        kept.append(row)
+    return kept
+
+
+def _invert_supported(inversions: list[tuple[dict[str, Any], str]], entities: list[dict[str, Any]],
+                      schema: ExtractionSchema | None, stats: dict[str, Any]) -> None:
+    """follows(A, B) = precedes(B, A), caused_by(A, B) = causes(B, A) ...: event relations keep one direction. The
+    inversion used to be done on the name alone, and "the lab follows the standard" became "the standard precedes the
+    lab" (C9). It is done now only when the endpoints' types show the inverted relation is the inverse predicate's:
+    each must be typed in the unit with a type the predicate takes -- the schema's declaration, or, where that is
+    missing or open to any type ("*"), the core event predicate's (precedes: event to event). A year in a name or an
+    open declaration is no evidence of order: versioned documents carry years too. Otherwise the relation keeps its
+    original predicate, direction and source."""
+    from ..ontology import EVENT_PREDICATES
+
+    declared = schema.allowed_ends() if schema else {}
+    core = {normalize_predicate(p["name"]): ({str(s).casefold() for s in p["source_parents"]},
+                                             {str(t).casefold() for t in p["target_parents"]}) for p in EVENT_PREDICATES}
+    typed: dict[str, str] = {}
+    for e in entities:                    # the first type wins: consolidate keeps it for the stored entity
+        typed.setdefault(entity_key(e["name"]), str(e.get("type") or ""))
+
+    def fits(name: str, allowed: set[str]) -> bool:
+        if "*" in allowed:                # only the core definition opens a side to any type (results_in's result)
+            return True
+        kind = typed.get(entity_key(name))
+        if not kind or not allowed:
+            return False
+        return schema.endpoint_ok(kind, allowed) if schema else kind.casefold() in allowed
+
+    for row, inverse in inversions:
+        core_src, core_tgt = core.get(inverse, (set(), set()))
+        src, tgt = declared.get(inverse) or (set(), set())
+        src = core_src if not src or "*" in src else src
+        tgt = core_tgt if not tgt or "*" in tgt else tgt
+        if fits(row["target"], src) and fits(row["source"], tgt):
+            row.update(source=row["target"], target=row["source"], predicate=inverse)
+        else:
+            stats["inversions_kept"] = int(stats.get("inversions_kept", 0)) + 1
 
 
 def consolidate(entities: list[dict[str, Any]], relations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -616,19 +729,22 @@ def _absorb_description(descriptions: list[str], desc: str) -> None:
 
 
 def prompt_hash() -> str:
-    from .time_context import INSTRUCTIONS, VERSION
+    from .time_context import BASE_INSTRUCTIONS, INSTRUCTIONS, NO_RECORDS_LINE, VERSION
     parts = [prompts.GRAPH_EXTRACTION_PROMPT, prompts.TABLE_GRAPH_EXTRACTION_PROMPT,
-             prompts.DEFAULT_EXAMPLES, prompts.CONTINUE_PROMPT, prompts.LOOP_PROMPT, INSTRUCTIONS, VERSION]
+             prompts.DEFAULT_EXAMPLES, prompts.CONTINUE_PROMPT, prompts.CONTINUE_BUDGET_NOTE, prompts.LOOP_PROMPT,
+             INSTRUCTIONS, BASE_INSTRUCTIONS, NO_RECORDS_LINE, VERSION]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def extraction_fingerprint(spec: LLMSpec, schema: ExtractionSchema, *, max_gleanings: int) -> str:
     # 类型菜单(含定义与父类)、本库 few-shot、按单元类型的上限都进指纹 —— 它们都在提示词里,
     # 改了缓存就失效;谓词清单仍按提示词里的完整形态(名字 + 描述 + 端点)算。
-    # 版本标签跟着落库的产出走:extract-v6 起名字只在看得出是 LaTeX 时才还原;extract-v7 起实体带类与实例、关系带起止
+    # 版本标签跟着落库的产出走:extract-v6 起名字只在看得出是 LaTeX 时才还原;extract-v7 起实体带类与实例、关系带起止;
+    # extract-v8 (B4): a unit called boilerplate only by a profile heading word is extracted with the body budget;
+    # (B3) a unit without source time context gets the short base and a line that no records apply (after "Output:")
     caps = ",".join(f"{k}={v[0]}/{v[1]}" for k, v in sorted(RECORD_CAPS.items())) + f",table={RECORD_CAPS_TABLE_BODY[0]}/{RECORD_CAPS_TABLE_BODY[1]}"
     raw = "|".join([
-        "extract-v7", spec.model_id, spec.protocol,
+        "extract-v8", spec.model_id, spec.protocol,
         type_menu(schema), predicate_menu(schema), schema.language or "",
         hashlib.sha256((schema.examples or "").encode("utf-8")).hexdigest()[:16], caps,
         str(int(max_gleanings)), str(GLEANING_MIN_TOKENS), prompt_hash(),
@@ -668,19 +784,25 @@ class GraphExtractor:
 
     def extract(self, unit: Unit) -> ExtractionResult:
         has_table = any(str(b).lower() == "table" for b in (unit.block_types or []))
+        # B4: a boilerplate call resting only on a profile heading word (weak, see units.classify_unit) is extracted
+        # with the body budget: the model may call it body afterwards (merge.combine_unit_kind), and what the capped
+        # first call did not produce could not be recovered then
+        budget_kind = "body" if getattr(unit, "kind_weak", False) else unit.kind
         # wide tables are shown to the model as "column: value" pairs (tabletext): the model miscounts columns in rows of a dozen cells
         prompt = render_extract_prompt(expand_wide_tables(unit.text) or unit.text, section=unit.section_label, schema=self.schema,
-                                       document=unit.document_label, unit_kind=unit.kind, has_table=has_table,
+                                       document=unit.document_label, unit_kind=budget_kind, has_table=has_table,
                                        document_date=str(getattr(unit, "doc_date", "") or ""))
-        messages: list[dict[str, str]] = [{"role": "user", "content": prompt + "\n" + prompt_context(unit)}]
+        messages: list[dict[str, str]] = [{"role": "user", "content": prompt + "\n" + extraction_context(unit)}]
         entities: list[dict[str, Any]] = []
         relations: list[dict[str, Any]] = []
         stats: dict[str, Any] = {"records": 0, "malformed": 0, "unknown_types": 0, "unknown_predicates": 0, "gleanings": 0,
                                  "truncated": 0}
         calls = 0
+        failures.step("first_call")
         response, n = self._ask(messages, stats)
         calls += n
         self._absorb(response, entities, relations, stats)
+        failures.holds(entities=len(entities), relations=len(relations))
         from .tabletext import contains_table
         if (self.max_gleanings and unit.n_tokens < GLEANING_MIN_TOKENS and not entities and not relations
                 and stats.get("unit_kind") != "boilerplate" and (has_table or contains_table(unit.text))):
@@ -689,24 +811,36 @@ class GraphExtractor:
             # nonempty extractions and ordinary prose keep their original path.
             recovery = render_extract_prompt(expand_wide_tables(unit.text) or unit.text,
                 section=unit.section_label, schema=self.schema, document=unit.document_label,
-                unit_kind=unit.kind, has_table=has_table,
+                unit_kind=budget_kind, has_table=has_table,
                 document_date=str(getattr(unit, "doc_date", "") or ""), table_recovery=True)
-            response, n = self._ask([{"role": "user", "content": recovery + "\n" + prompt_context(unit)}], stats)
+            failures.step("table_recovery")
+            response, n = self._ask([{"role": "user", "content": recovery + "\n" + extraction_context(unit)}], stats)
             calls += n
             stats["table_recovery"] = 1
             stats["gleanings"] += 1
             previous_kind = stats.pop("unit_kind", "body")
+            previous_explicit = stats.pop("unit_kind_explicit", 0)
             self._absorb(response, entities, relations, stats)
+            failures.holds(entities=len(entities), relations=len(relations))
             if not entities and not relations:
                 stats["unit_kind"] = previous_kind
+                stats["unit_kind_explicit"] = previous_explicit
         rounds = self.max_gleanings if unit.n_tokens >= GLEANING_MIN_TOKENS else 0
+        glean = prompts.CONTINUE_PROMPT
+        if budget_kind == "boilerplate":
+            # B4: hard-evidence boilerplate keeps its limit through gleaning; records over it are not cut afterwards
+            # (a supported entity can come late, and cutting it would leave its edges without an end)
+            total, ents = record_caps("boilerplate")
+            glean = prompts.CONTINUE_PROMPT + prompts.CONTINUE_BUDGET_NOTE.format(max_records=total, max_entities=ents)
         for round_index in range(rounds):
             messages = messages + [{"role": "assistant", "content": response},
-                                   {"role": "user", "content": prompts.CONTINUE_PROMPT}]
+                                   {"role": "user", "content": glean}]
+            failures.step("gleaning")
             response, n = self._ask(messages, stats)
             calls += n
             stats["gleanings"] += 1
             self._absorb(response, entities, relations, stats)
+            failures.holds(entities=len(entities), relations=len(relations))
             if round_index >= rounds - 1:
                 break
             messages = messages + [{"role": "assistant", "content": response},
@@ -714,10 +848,19 @@ class GraphExtractor:
             # the answer to the yes/no question becomes response: it is what the next round appends to the history.
             # Appending the previous gleaning output instead would put that output into the history twice, as if
             # the model had answered the yes/no question with it
+            failures.step("continue_question")
             response = self.client.chat(messages, max_tokens=8)
+            failures.returned()
             calls += 1
             if not response.strip().upper().startswith("Y"):
                 break
+        failures.step("postprocess")
+        # a relation named by a document title stands when the unit typed that title as a document, in any reply (F7)
+        relations = resolve_document_ends(relations, entities, self.schema, stats)
+        # inverse predicates are decided with every entity the unit's replies typed (C9)
+        pending = [(r, r.pop("_inverse")) for r in relations if r.get("_inverse")]
+        if pending:
+            _invert_supported(pending, entities, self.schema, stats)
         context = "\n".join([unit.text or "", unit.document_label or "", unit.section_label or "", unit.rel_path or ""])
         entities, relations, ungrounded = ground_records(entities, relations, context=context, example_names=self.example_names)
         stats["ungrounded"] = ungrounded
@@ -728,19 +871,30 @@ class GraphExtractor:
         entities, relations = consolidate(entities, relations)
         return ExtractionResult(unit_id=unit.unit_id, entities=entities, relations=relations, calls=calls, stats=stats)
 
+    def _response_ok(self, text: str) -> bool:
+        return extraction_response_ok(text, self.schema)
+
     def _ask(self, messages: list[dict[str, str]], stats: dict[str, Any]) -> tuple[str, int]:
         """One extraction call. When the output is truncated by max_tokens, the records already written are usable
         but the rest is lost, and this step used to ignore finish_reason, so the loss left no trace: now the call
         is repeated with twice the budget; if still truncated, the longer reply is kept and truncated is counted.
         Returns (text, number of calls)."""
         meta: dict[str, Any] = {}
-        response = self.client.chat(messages, max_tokens=self.max_tokens, validate=extraction_response_ok,
+        response = self.client.chat(messages, max_tokens=self.max_tokens, validate=self._response_ok,
                                     correction=_EXTRACTION_NUDGE, meta=meta)
+        failures.returned()
         calls = 1
         if meta.get("truncated"):
+            if failures.active():
+                # the truncated reply is not merged yet: if the doubled retry fails, its records go with the unit
+                ents, rels, _ = parse_records(response, self.schema)
+                failures.pending(entities=len(ents), relations=len(rels))
+            failures.step("retry_doubled")
             again_meta: dict[str, Any] = {}
-            again = self.client.chat(messages, max_tokens=self.max_tokens * 2, validate=extraction_response_ok,
+            again = self.client.chat(messages, max_tokens=self.max_tokens * 2, validate=self._response_ok,
                                      correction=_EXTRACTION_NUDGE, meta=again_meta)
+            failures.returned()
+            failures.pending()
             calls += 1
             if not again_meta.get("truncated") or len(again) > len(response):
                 response, meta = again, again_meta
@@ -750,11 +904,11 @@ class GraphExtractor:
 
     def _absorb(self, response: str, entities: list[dict[str, Any]], relations: list[dict[str, Any]],
                 stats: dict[str, int]) -> None:
-        ents, rels, s = parse_records(response, self.schema)
+        ents, rels, s = parse_records(response, self.schema, invert=False)
         entities.extend(ents)
         relations.extend(rels)
         for k, v in s.items():
-            if k == "unit_kind":
+            if k in ("unit_kind", "unit_kind_explicit"):
                 stats.setdefault(k, v)       # the first round's verdict wins; gleaning rounds do not override it
             else:
                 stats[k] = stats.get(k, 0) + v

@@ -107,6 +107,24 @@ def graph_build(kb_id: str, payload: dict[str, Any] | None = None) -> dict[str, 
     return _wrap(service.trigger_graph_build, kb_id, mode=(payload or {}).get("mode", "build"))
 
 
+@router.post("/kbs/{kb_id}/graph_candidates")
+def start_graph_candidate(kb_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """建一个候选版本:整库建、不上线,可按版本检索(/search 的 graph_versions、邻域与事实的 read_version),
+    对比报告照存;payload 里的 records 是只套在这个候选上的修正记录,上线时才写进更正文件。"""
+    return _wrap(service.start_graph_candidate, kb_id, records=(payload or {}).get("records"))
+
+
+@router.get("/kbs/{kb_id}/graph_candidates")
+def graph_candidates(kb_id: str) -> dict[str, Any]:
+    return _wrap(service.graph_candidates, kb_id)
+
+
+@router.post("/kbs/{kb_id}/graph_candidates/{graph_version}/publish")
+def publish_graph_candidate(kb_id: str, graph_version: str) -> dict[str, Any]:
+    """把核对过的候选上线:上线前核对现行版本、文档、标签和更正文件都还是它建图时的样子,变了就拒绝。"""
+    return _wrap(service.publish_graph_candidate, kb_id, graph_version)
+
+
 @router.post("/kbs/{kb_id}/parse_pause")
 def parse_pause(kb_id: str) -> dict[str, Any]:
     return _wrap(service.pause_parsing, kb_id)
@@ -160,10 +178,11 @@ def download_graph_schema(kb_id: str, version_id: str) -> Response:
 
 @router.post("/kbs/{kb_id}/graph_schema/upload")
 async def upload_graph_schema(kb_id: str, request: Request, adopt: bool = False) -> dict[str, Any]:
-    """上传 LinkML 模式:请求体是 YAML 原文(或 {"linkml": "<YAML 原文>"})。默认只入环不生效,和抽取一样由人选中保存;
-    adopt=true 直接生效。"""
+    """上传 LinkML 模式:请求体是 YAML 原文(或 {"linkml": "<YAML 原文>", "examples": "<语料示例>"})。默认只入环不生效,
+    和抽取一样由人选中保存;adopt=true 直接生效。examples 不给就沿用它修订的那一版里与新标签相容的示例,给空串就不要示例。"""
     body = await request.body()
     ctype = str(request.headers.get("content-type") or "")
+    examples = None
     if "json" in ctype:
         try:
             payload = json.loads(body.decode("utf-8") or "{}")
@@ -172,8 +191,11 @@ async def upload_graph_schema(kb_id: str, request: Request, adopt: bool = False)
         text = payload.get("linkml") if isinstance(payload, dict) else None
         if not isinstance(text, str):
             raise HTTPException(status_code=422, detail="A JSON request body needs a linkml field (the YAML text)")
+        examples = payload.get("examples")
+        if examples is not None and not isinstance(examples, str):
+            raise HTTPException(status_code=422, detail="examples must be text")
         body = text.encode("utf-8")
-    return _wrap(service.upload_graph_schema, kb_id, body, adopt=adopt)
+    return _wrap(service.upload_graph_schema, kb_id, body, adopt=adopt, examples=examples)
 
 
 @router.delete("/kbs/{kb_id}/graph_schema/{version_id}")

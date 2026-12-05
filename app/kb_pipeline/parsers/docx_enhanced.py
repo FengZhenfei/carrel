@@ -31,11 +31,13 @@ def parse_docx_enhanced(
     vlm_prompt: str | None = None,
     progress_cb=None,
 ) -> list[ParsedBlock]:
+    unread: list[ParsedBlock] = []           # pictures the recogniser named without delivering their file
     blocks = mineru_docx_blocks(
         mineru_url=mineru_url,
         path=path,
         cache_dir=cache_dir,
         timeout=timeout,
+        unread_pictures=unread,
     )
     # docx used to have no merge step at all: every MinerU paragraph and every sub-heading line was a
     # block of its own. Measured, the median mineru-3.4.4-docx-v1 chunk was only 20 tokens and 70%
@@ -53,6 +55,15 @@ def parse_docx_enhanced(
     media_blocks = [block for block in blocks if block.block_type in {"image", "chart"} and block.visual_ref]
     if not media_blocks:
         media_blocks = extract_docx_media_blocks(path=path, cache_dir=cache_dir)
+        if media_blocks:
+            # None of the recogniser's pictures came with a file, and the pictures of the kinds listed in
+            # MEDIA_SUFFIXES were read from the document itself instead. A picture the recogniser named with one of
+            # those suffixes is taken to be in the index that way and is not reported as unread; one named as
+            # anything else (a vector drawing) still is. Which picture read here is which of the named ones cannot
+            # be told, so on this path the count is an estimate: one too many for a drawing the document also holds
+            # as a raster copy, too few when the recogniser named more raster pictures than could be read here.
+            unread = [block for block in unread
+                      if Path(str(block.metadata.get("named_file") or "")).suffix.lower() not in MEDIA_SUFFIXES]
         blocks.extend(media_blocks)
     enrich_blocks_with_vlm(
         media_blocks,
@@ -70,7 +81,14 @@ def parse_docx_enhanced(
     tidy_visual_blocks(media_blocks)
     ensure_visual_blocks_have_text(media_blocks, doc_name=path.name)
     blocks = place_chart_blocks(blocks, extract_docx_chart_blocks(path))
-    return attach_note_blocks(blocks, extract_docx_note_blocks(path, blocks))
+    blocks = attach_note_blocks(blocks, extract_docx_note_blocks(path, blocks))
+    # The unread pictures go last, for the chunk check to count: no step above has met them
+    # (mineru_pdf.unread_picture). A result without any block stays one.
+    return blocks + unread if blocks else blocks
+
+
+# The pictures extract_docx_media_blocks reads from the file itself
+MEDIA_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 
 
 def extract_docx_media_blocks(*, path: Path, cache_dir: Path) -> list[ParsedBlock]:
@@ -86,7 +104,7 @@ def extract_docx_media_blocks(*, path: Path, cache_dir: Path) -> list[ParsedBloc
             )
             for idx, name in enumerate(names, start=1):
                 suffix = Path(name).suffix.lower()
-                if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+                if suffix not in MEDIA_SUFFIXES:
                     continue
                 out = media_dir / Path(name).name
                 if not out.exists():

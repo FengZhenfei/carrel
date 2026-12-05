@@ -9,6 +9,7 @@ import sqlite3
 import requests
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import db
@@ -756,27 +757,52 @@ def cmd_reset(args: argparse.Namespace) -> int:
         q = None if light else qdrant_client(settings.qdrant_url, settings.qdrant_api_key)
         if not args.keep_collection and q is not None:
             q.get_collections()
-        reset_collections: set[str] = set()
-        for key, source in selected:
-            # After resetting the main KB the graph corpus is stale and every baseline point_id in
-            # graph_builds is invalid: a KB whose rebuild is only interval-triggered would serve graph
-            # retrieval inconsistent with the main KB for a whole cycle. Unless --keep-graph, tear down
-            # the graph side as well.
-            if not getattr(args, "keep_graph", False):
-                from .maintenance import _drop_graph_data
+        # The graph side is torn down below under the build lock, as deleting a graph or a library does: not while a
+        # graph build or a candidate publish is running (it would write into what is being deleted), and an
+        # interrupted publish is undone there first (2026-12-02 joint review, round 2)
+        guard = None
+        if not getattr(args, "keep_graph", False):
+            from .graph.lock import GraphBuildLock
 
-                graph_errors: list[str] = []
-                dropped = _drop_graph_data(settings, con, kb_id=source.kb_id,
-                                           collection=source.collection, errors=graph_errors)
-                print(f"graph-dropped:{key}:{json.dumps(dropped, ensure_ascii=False)}")
-                for err in graph_errors:
-                    print(f"graph-drop-error:{err}", file=sys.stderr)
-            counts = db.purge_kb_state(con, source.kb_id)
-            cache_dir = settings.cache_dir / "parse" / source.kb_id
-            if cache_dir.exists() and not args.keep_cache:
-                shutil.rmtree(cache_dir)
-            print(f"state-purged:{key}:{source.kb_id}:{counts}")
-            reset_collections.add(source.collection)
+            guard = GraphBuildLock(settings)
+            try:
+                guard.acquire()
+            except RuntimeError as exc:
+                print(f"a graph build or candidate publish is running ({exc}); nothing was reset. Rerun when it is "
+                      "done, or use --keep-graph", file=sys.stderr)
+                return 2
+        reset_collections: set[str] = set()
+        not_reset: list[str] = []
+        try:
+            for key, source in selected:
+                # After resetting the main KB the graph corpus is stale and every baseline point_id in
+                # graph_builds is invalid: a KB whose rebuild is only interval-triggered would serve graph
+                # retrieval inconsistent with the main KB for a whole cycle. Unless --keep-graph, tear down
+                # the graph side as well.
+                if guard is not None:
+                    from .maintenance import _drop_graph_data
+
+                    graph_errors: list[str] = []
+                    dropped = _drop_graph_data(settings, con, kb_id=source.kb_id,
+                                               collection=source.collection, errors=graph_errors)
+                    print(f"graph-dropped:{key}:{json.dumps(dropped, ensure_ascii=False)}")
+                    for err in graph_errors:
+                        print(f"graph-drop-error:{err}", file=sys.stderr)
+                    if dropped.get("teardown_stopped"):
+                        # an interrupted candidate publish could not be undone: the library is left as it was, its
+                        # state included, and the reset exits non-zero (2026-12-02 joint review, round 3)
+                        print(f"not-reset:{key}:{source.kb_id}", file=sys.stderr)
+                        not_reset.append(key)
+                        continue
+                counts = db.purge_kb_state(con, source.kb_id)
+                cache_dir = settings.cache_dir / "parse" / source.kb_id
+                if cache_dir.exists() and not args.keep_cache:
+                    shutil.rmtree(cache_dir)
+                print(f"state-purged:{key}:{source.kb_id}:{counts}")
+                reset_collections.add(source.collection)
+        finally:
+            if guard is not None:
+                guard.release()
 
         if not args.keep_collection:
             for collection in sorted(reset_collections):
@@ -790,6 +816,10 @@ def cmd_reset(args: argparse.Namespace) -> int:
                     print(search_fts.delete_collection(settings.opensearch_url, collection=collection))
                     if not args.no_recreate:
                         print(ensure_collection(q, collection, settings.vector_layout))
+    if not_reset:
+        print(f"not reset (an interrupted candidate publish could not be undone; rerun once it can be): "
+              f"{', '.join(not_reset)}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1004,12 +1034,24 @@ def cmd_graph(args: argparse.Namespace) -> int:
         print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
         return 0
 
-    selected = _selected_sources(
-        settings,
-        source_keys=getattr(args, "source", None),
-        collections=getattr(args, "collection", None),
-        all_sources=getattr(args, "all", False),
-    )
+    try:
+        selected = _selected_sources(
+            settings,
+            source_keys=getattr(args, "source", None),
+            collections=getattr(args, "collection", None),
+            all_sources=getattr(args, "all", False),
+        )
+    except ValueError:
+        # Only the case it is for: a named candidate whose one library, named alone, cannot be selected. Not a dry run
+        # (it previews a request a real build may still read once the library is back), nor a command that also names
+        # a wrong source or collection: its libraries that can be selected keep their requests, and the command can be
+        # run again corrected (2026-12-02 review of batch 13)
+        keys = [str(k) for k in (getattr(args, "source", None) or [])]
+        if (args.graph_command == "build" and getattr(args, "candidate", False) and getattr(args, "graph_version", None)
+                and not getattr(args, "dry_run", False) and len(keys) == 1 and not getattr(args, "collection", None)
+                and not getattr(args, "all", False) and keys[0] not in settings.sources):
+            _withdraw_unselected_candidate(settings, keys[0], args.graph_version)
+        raise
     if not selected:
         selected = [(key, source) for key, source in settings.sources.items() if source.graph_enabled]
     if not selected:
@@ -1037,6 +1079,7 @@ def cmd_graph(args: argparse.Namespace) -> int:
                     activate_aliases=not args.no_activate_aliases,
                     allow_existing_graph_version=args.allow_existing_graph_version,
                     run_gc=not args.no_graph_gc,
+                    candidate=args.candidate,
                 )
             )
         print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -1099,11 +1142,13 @@ def cmd_graph(args: argparse.Namespace) -> int:
                     if blocked:
                         decision["build_skipped"] = blocked
                         return
+                    refresh = None
                     if resuggest and not args.dry_run:
                         # A threshold-triggered full rebuild first re-extracts a label version on top of the
                         # current version + endpoint ledger and activates it (requested by the user on
-                        # 2026-09-08); if extraction fails (model fault), build with the current version
-                        # rather than letting the full rebuild get stuck at this step
+                        # 2026-09-08). If that fails it makes no version (B1) and the build goes on with the
+                        # version in effect -- only when that one is complete (checked below; user decision
+                        # 2026-11-26); the failed step goes into the build record
                         from .graph.schema_flow import resuggest_for_rebuild
 
                         was_paused = bool(source.graph_paused)
@@ -1111,10 +1156,11 @@ def cmd_graph(args: argparse.Namespace) -> int:
                             source, info = resuggest_for_rebuild(
                                 settings, source, baseline_version=decision.get("baseline_graph_version"))
                         except Exception as exc:
-                            info = {"error": repr(exc)}
-                            print(f"[graph] {key}: schema resuggest failed, building with the current version: {exc!r}",
+                            info = {"error": repr(exc), "failed_step": getattr(exc, "step", None)}
+                            print(f"[graph] {key}: label re-extraction failed, no new version: {exc!r}",
                                   file=sys.stderr, flush=True)
                         decision["schema_resuggest"] = info
+                        refresh = info
                         # There is no run record yet during the minutes spent re-extracting labels, so switching
                         # the graph off or pausing it meanwhile only saved the configuration: go by what was read
                         # after the re-extraction
@@ -1122,9 +1168,19 @@ def cmd_graph(args: argparse.Namespace) -> int:
                             decision["build_skipped"] = {
                                 "reason": "paused_by_operator" if source.graph_enabled else "disabled"}
                             return
+                    if not args.dry_run:
+                        # Keep serving the published graph if the active label version is incomplete.
+                        from .graph.schema_flow import active_version_problems, registered_config
+
+                        problems = active_version_problems(registered_config(settings, source.kb_id) or {})
+                        if problems:
+                            decision["build_skipped"] = {"reason": "labels_incomplete", "detail": "; ".join(problems)}
+                            print(f"[graph] {key}: {'; '.join(problems)}; rebuild skipped until the labels are "
+                                  "extracted again", file=sys.stderr, flush=True)
+                            return
                     decision["build"] = build_graph(
                         settings, source_key=key, source=source, dry_run=args.dry_run,
-                        allow_existing_graph_version=False,
+                        allow_existing_graph_version=False, schema_refresh=refresh,
                     )
 
                 if closed:
@@ -1200,6 +1256,10 @@ def cmd_graph(args: argparse.Namespace) -> int:
                             "reason": decision.get("reason"), "append_reason": append_info.get("reason"),
                             "skipped_reason": skipped.get("reason"), "error": decision.get("error"),
                             "resumed_graph_version": decision.get("resumed_graph_version"),
+                            # B1: why a rebuild was skipped (incomplete labels), and a failed label re-extraction
+                            "skipped_detail": skipped.get("detail"),
+                            "label_refresh_error": (decision.get("schema_resuggest") or {}).get("error"),
+                            "label_refresh_step": (decision.get("schema_resuggest") or {}).get("failed_step"),
                         })
                 except Exception as record_exc:
                     print(f"[graph] record check failed for {key}: {record_exc!r}", file=sys.stderr, flush=True)
@@ -1247,6 +1307,26 @@ def cmd_graph(args: argparse.Namespace) -> int:
     if args.graph_command == "neo4j-import":
         if len(selected) != 1 and args.graph_version:
             raise ValueError("--graph-version can only be used with a single selected source")
+        if not args.dry_run:
+            # an interrupted candidate publish is settled first, under the build lock
+            from .graph.candidates import publish_pending, recover_publish
+            from .graph.lock import GraphBuildLock
+            for _, one in selected:
+                if publish_pending(settings, one.collection):
+                    guard = GraphBuildLock(settings)
+                    guard.acquire()
+                    try:
+                        recover_publish(settings, one, get_storage(settings))
+                    finally:
+                        guard.release()
+        if args.graph_version and not args.no_activate and not args.dry_run:
+            from .graph.candidates import unpublished_candidate
+            (_, only), = selected
+            with db.connect(settings.state_db) as con:
+                if unpublished_candidate(db.graph_build_by_version(con, only.collection, args.graph_version)):
+                    raise ValueError(f"{args.graph_version} is a candidate that was never published: publish it "
+                                     "(POST /kbs/{kb_id}/graph_candidates/{graph_version}/publish, or graph rollback, "
+                                     "which publishes it) or import it with --no-activate")
         results = [
             get_storage(settings).graph.import_version(
                 source_key=key,
@@ -1308,10 +1388,13 @@ def cmd_graph(args: argparse.Namespace) -> int:
             if len(selected) != 1 or not args.graph_version:
                 raise ValueError("delete requires one source and --graph-version")
             _,source = selected[0]
-            if store.graph.stats(source.kb_id)[0] == args.graph_version:
-                raise ValueError("cannot delete the active graph version")
-            result = store.graph.collect_versions(sources=[source],retention_days=365000,
-                discard_versions=[args.graph_version],dry_run=args.dry_run)
+            with _version_delete_guard(settings, source, store, dry_run=args.dry_run) as recovered:
+                if store.graph.stats(source.kb_id)[0] == args.graph_version:      # after the recovery: it may move
+                    raise ValueError("cannot delete the active graph version")
+                result = store.graph.collect_versions(sources=[source],retention_days=365000,
+                    discard_versions=[args.graph_version],dry_run=args.dry_run)
+            if recovered:
+                result["recovered_publish"] = recovered
         print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0
 
@@ -1333,17 +1416,66 @@ def cmd_graph(args: argparse.Namespace) -> int:
         if len(selected) != 1 or not args.graph_version:
             raise ValueError("neo4j-delete requires one selected source and --graph-version")
         key, source = selected[0]
-        result = delete_neo4j_graph_version(
-            settings,
-            source=source,
-            graph_version=args.graph_version,
-            dry_run=args.dry_run,
-        )
+        with _version_delete_guard(settings, source, None, dry_run=args.dry_run) as recovered:
+            # as on the Light store: deleting the active version's nodes left the library's marker on a version with
+            # no nodes (2026-12-02 review of the joint-review fixes, item 2). After the recovery, which may move it
+            from .graph.neo4j_import import active_projection_version
+            if active_projection_version(settings, source=source) == args.graph_version:
+                raise ValueError("cannot delete the active graph version")
+            result = delete_neo4j_graph_version(
+                settings,
+                source=source,
+                graph_version=args.graph_version,
+                dry_run=args.dry_run,
+            )
         result["source"] = key
+        if recovered:
+            result["recovered_publish"] = recovered
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
     raise ValueError(f"unknown graph command: {args.graph_command}")
+
+
+def _withdraw_unselected_candidate(settings, source_key: str, graph_version: str) -> None:
+    """A candidate build started for a library that is not among the sources now (closed, made inactive by the scan
+    while its directory was gone, its directory or its config unreadable for the moment) stops here, before the build,
+    whose failure path withdraws a request that never got a build record: the request is withdrawn here instead, or
+    its record ids stay taken with no candidate to see (2026-12-02 review of batch 12). A library with a build record of
+    that version keeps it; a key no library has is left alone."""
+    from types import SimpleNamespace
+
+    from .graph.candidates import withdraw_request
+
+    try:
+        with db.connect(settings.state_db) as con:
+            row = con.execute("SELECT kb_id, collection FROM kb_sources WHERE kb_id = ?", (str(source_key),)).fetchone()
+        if row is not None:
+            withdraw_request(settings, SimpleNamespace(kb_id=str(row["kb_id"]), collection=str(row["collection"])),
+                             str(graph_version))
+    except Exception as exc:                   # the refusal itself is what the caller reports
+        print(f"[graph] the request of candidate {graph_version} could not be withdrawn: {exc!r}", file=sys.stderr)
+
+
+@contextmanager
+def _version_delete_guard(settings, source, store, *, dry_run: bool):
+    """graph neo4j-delete, on either store: the build lock held throughout (refused while a build or a publish holds
+    it) and an interrupted candidate publish of the library settled first. Deleting the version its record would put
+    back left a record no later operation could settle (2026-12-02 joint review, rounds 4 and 5). A dry run deletes
+    nothing and takes neither. Yields what the recovery did, None when there was nothing to recover."""
+    if dry_run:
+        yield None
+        return
+    from .graph.candidates import publish_pending, recover_publish
+    from .graph.lock import GraphBuildLock
+
+    guard = GraphBuildLock(settings)
+    guard.acquire()
+    try:
+        yield (recover_publish(settings, source, store if store is not None else get_storage(settings))
+               if publish_pending(settings, source.collection) else None)
+    finally:
+        guard.release()
 
 
 def _selected_sources(settings, *, source_keys: list[str] | None, collections: list[str] | None, all_sources: bool):
@@ -1591,6 +1723,8 @@ def build_parser() -> argparse.ArgumentParser:
     graph_build.add_argument("--no-activate-aliases", action="store_true")
     graph_build.add_argument("--allow-existing-graph-version", action="store_true")
     graph_build.add_argument("--no-graph-gc", action="store_true")
+    graph_build.add_argument("--candidate", action="store_true",
+                             help="Build a candidate version: not published, readable by version, published after review")
     graph_build.set_defaults(func=cmd_graph)
 
     graph_check = graph_sub.add_parser("check-rebuild", help="Scheduled check: full rebuild when the policy is due, otherwise append new/changed documents (--execute to run)")

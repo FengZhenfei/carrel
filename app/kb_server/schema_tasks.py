@@ -91,7 +91,11 @@ def start(settings: Any, source: Any, spec: Any) -> dict[str, Any]:
             except LLMInterrupted:
                 _finish(settings, kb_id, token, "cancelled")
             except Exception as exc:
-                _finish(settings, kb_id, token, "failed", f"{type(exc).__name__}: {exc}")
+                from kb_pipeline.graph.schema import LabelInductionIncomplete
+
+                # an incomplete answer says itself which step stopped and that the version in effect is kept (B1)
+                _finish(settings, kb_id, token, "failed",
+                        str(exc) if isinstance(exc, LabelInductionIncomplete) else f"{type(exc).__name__}: {exc}")
             finally:
                 _active.pop(token, None)
                 flow.release_suggest(settings, kb_id, token)

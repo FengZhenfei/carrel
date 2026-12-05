@@ -20,7 +20,7 @@ from ..headings import (
 from .common import HeadingResolver, SectionTracker, bbox, caption_of, clean_heading_text, clean_text, footnote_of, heading_level, item_text, label_of, markdown_to_blocks, page_idx, walk_dicts
 from .errors import FAILURE_SCOPE_MINERU
 from .service_clients import call_mineru_sync, extract_content_list, extract_images, extract_markdown, mineru_parser_profile
-from .mineru_quality import merge_table_placeholders, recover_pdf_items
+from .mineru_quality import merge_table_placeholders, recover_pdf_items, tables_beyond_their_parts
 from .pdf_code import repair_code_items
 from .pdf_table_layout import attach_table_notes
 
@@ -747,7 +747,10 @@ def mineru_pdf_blocks(
     path: Path,
     cache_dir: Path,
     timeout: int = 43200,
+    unread_pictures: list[ParsedBlock] | None = None,
 ) -> list[ParsedBlock]:
+    """unread_pictures, when given, receives one block for every picture the recogniser named without delivering
+    its file (unread_picture). They are not part of the returned sequence."""
     out_json = cache_dir / "mineru" / "result.json"
     out_md = cache_dir / "mineru" / "result.md"
     try:
@@ -769,6 +772,7 @@ def mineru_pdf_blocks(
     items = recover_pdf_items(content if content else list(walk_dicts(payload)), payload)
     items = attach_table_notes(repair_code_items(items, path), path)
     items = merge_table_placeholders(items, path)
+    beyond_their_parts = tables_beyond_their_parts(items, payload)
 
     blocks: list[ParsedBlock] = []
     seen: set[tuple] = set()
@@ -917,7 +921,16 @@ def mineru_pdf_blocks(
             # units and data sources silently vanished from the index.
             text = f"{text}\nFOOTNOTE: {footnote}".strip()
         image_path = resolve_image_path(item, image_map, allowed_root=cache_dir / "mineru")
-        if not text and not image_path:
+        # A picture whose file did not come with the result is reported once for every place it stands in, on the
+        # side (unread_picture). Its caption is kept, in a picture block without a file; with neither caption nor
+        # text the item is dropped here as it always was, so the sequence is the one that was built before.
+        unread = missing_picture_file(item, typ, image_path)
+        place = ("unread picture", unread, page_idx(item), tuple(bbox(item) or ()))
+        if unread and unread_pictures is not None and place not in seen:
+            seen.add(place)
+            unread_pictures.append(unread_picture(item, typ, unread, doc_type="pdf", number=len(unread_pictures) + 1,
+                                                  parser_profile=mineru_parser_profile(payload, PDF_PARSER_PROFILE)))
+        if not text and not image_path and not (unread and caption_of(item)):
             continue
         if "table" in typ:
             block_type = "table"
@@ -948,8 +961,10 @@ def mineru_pdf_blocks(
             latex = None
 
         page = page_idx(item)
+        # (a picture kept for its caption alone has no file and no text to tell it from another one at the same
+        # place: the file the recogniser named does)
         key = (block_type, hashlib.sha256(text.encode("utf-8")).hexdigest(),
-               str(image_path or ""), page, tuple(bbox(item) or ()))
+               str(image_path or (unread if not text else "")), page, tuple(bbox(item) or ()))
         if key in seen:
             continue
         seen.add(key)
@@ -957,7 +972,10 @@ def mineru_pdf_blocks(
         metadata = {
             "section_path": [] if item_index in toc_items else effective_section_path,
             "source_type": typ,
-            "source_item": {k: v for k, v in item.items() if k not in {"text", "content", "html", "latex"}},
+            # (the recogniser's readings of continuation regions are working data: table_continuation_regions below)
+            "source_item": {k: v for k, v in item.items()
+                            if k not in {"text", "content", "html", "latex", "_pdf_marked_table_sources",
+                                         "_pdf_merged_table_parts"}},
         }
         if item_index in toc_items:
             metadata["is_toc"] = True
@@ -968,6 +986,14 @@ def mineru_pdf_blocks(
         if item.get("_pdf_table_note_sources") or item.get("_pdf_merged_table_sources"):
             metadata["source_regions"] = ([{"page": page, "bbox": bbox(item)}]
                 + list(item.get("_pdf_merged_table_sources") or []) + list(item.get("_pdf_table_note_sources") or []))
+        if item.get("_pdf_merged_table_parts"):
+            # what the recogniser read in every part, the first one first: working data of the text-layer check
+            # (pdf_textlayer.lost_text_pages), dropped once it has run (pdf_enhanced)
+            metadata["table_part_texts"] = [dict(part) for part in item["_pdf_merged_table_parts"]]
+        if item.get("_pdf_marked_table_sources"):
+            # continuation regions known from the recogniser's merge marks, each with the recogniser's reading of it:
+            # compared with the source once the table is finished (table_repair.supplement_table_continuations)
+            metadata["table_continuation_regions"] = [dict(r) for r in item["_pdf_marked_table_sources"]]
         if item.get("_pdf_code_label_sources"):
             metadata["code_context_sources"] = [dict(r) for r in item["_pdf_code_label_sources"]]
         if item.get("_pdf_code_language"):
@@ -976,6 +1002,10 @@ def mineru_pdf_blocks(
             metadata["pdf_code_recovery"] = item["_pdf_code_recovery"]
         if item.get("source_page_end") is not None:
             metadata["page_end"] = item["source_page_end"]
+        if item_index in beyond_their_parts:
+            # holds rows of other pages: a review of its own picture may not rewrite it. Read and removed by
+            # table_repair.review_pdf_tables; no part of the stored block.
+            metadata["table_beyond_own_part"] = True
         if block_type in {"image", "chart"} and item.get("content") and not item.get("text"):
             metadata["image_text_source"] = "model"
         if block_type == "title":
@@ -1079,3 +1109,51 @@ def resolve_image_path(
                 continue
             return str(candidate)
     return None
+
+
+def missing_picture_file(item: dict[str, Any], label: str, image_path: str | None) -> str:
+    """The file the recogniser names for a picture when that file did not come with its result, otherwise "".
+
+    Such an item used to be dropped when it had no text of its own, its caption with it, and kept without a word
+    about the picture when it had. The readers now keep the caption, in a picture block without a file where the
+    picture stands, and report every such picture once (unread_picture). A table or an equation names a file too, a
+    crop of its own region. Its content is its text, so it is not counted here.
+    """
+    if image_path or any(token in label for token in ("table", "equation", "formula")):
+        return ""
+    if not any(token in label for token in ("image", "figure", "chart", "picture")):
+        return ""
+    return next((item[key].strip() for key in ("img_path", "image_path", "path")
+                 if isinstance(item.get(key), str) and item[key].strip()), "")
+
+
+def unread_picture(item: dict[str, Any], label: str, named: str, *, doc_type: str, parser_profile: str,
+                   number: int) -> ParsedBlock:
+    """Stands for one picture the recogniser named without delivering its file (named: missing_picture_file), so
+    that the chunk check can count it (images_unreadable).
+
+    It is not part of the document's block sequence. A reader hands these blocks to its caller on the side, and the
+    route appends them after the last step that reads the sequence: heading adoption, the joining of a table
+    continued on the next page and the check of the text layer never meet one. The block has no text, no caption,
+    no page and no region: it yields no chunk, and nothing is written in the picture's place.
+
+    Whatever the item itself says stays in the sequence: text of its own in the block it always had, and a caption,
+    which used to be dropped with the item, in a picture block without a file. The steps treat that block as they
+    treat any picture with a caption, so the blocks around it are cut as they are around a picture that was read.
+    """
+    return ParsedBlock(
+        parser="mineru",
+        parser_profile=parser_profile,
+        doc_type=doc_type,
+        block_type="chart" if "chart" in label else "image",
+        text="",
+        block_id=f"mineru-unread-picture-{number:05d}",
+        metadata={
+            "source_type": label,
+            "source_item": {k: v for k, v in item.items() if k not in {"text", "content", "html", "latex"}},
+            "named_file": named,
+            # the marks a picture whose file is gone gets from the description step (visual_blocks)
+            "vlm_status": "skipped",
+            "vlm_skip_reason": "missing_image",
+        },
+    )

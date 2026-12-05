@@ -680,7 +680,7 @@ class GraphPhaseResumeTests(unittest.TestCase):
                 s, _ = discovery.enroll(con, mirror, "库C")
                 discovery.set_config(con, s.kb_id, {
                     "graph_enabled": True,
-                    "graph_llm": {"extract": "m", "summarize": "m"}})
+                    "graph_llm": {"extract": "m", "summarize": "m", "tune": "m"}})
                 bid = db.begin_graph_build(con, source_key=s.kb_id, kb_id=s.kb_id,
                                            source_collection=s.collection, graph_version="v-halt",
                                            cache_fingerprint="fp")
@@ -826,7 +826,7 @@ class GraphBuildRecordPruneTests(unittest.TestCase):
                 self.assertEqual(db.count_graph_builds_since(con, "kb_1", kind="append", since_ts=110), 2)   # policy counts unaffected
                 self.assertEqual(db.prune_graph_builds(con, "kb_1"), 0)
         src = _repo_file("app/kb_pipeline/graph/build.py")
-        self.assertIn('return db.prune_graph_builds(con, source.kb_id, keep_versions=kept)', src)                      # the end-of-build cleanup still prunes records
+        self.assertIn('pruned = db.prune_graph_builds(con, source.kb_id, keep_versions=kept)', src)                   # the end-of-build cleanup still prunes records
         # Codex 2026-09-13 F05: the sample list is capped at 50 and the total kept separately; the API uses the
         # total; truncation in this run and truncation in the cached assets are reported separately
         self.assertIn('"partial_units_total": sum(', src)
@@ -870,7 +870,8 @@ class ExtractionPersistenceTests(unittest.TestCase):
                 self.assertEqual(db.graph_extraction_count(con, "kb_009"), 1)            # other KBs untouched
         src = (Path(__file__).resolve().parents[1] / "kb_pipeline" / "graph" / "build.py").read_text(encoding="utf-8")
         self.assertIn("db.prune_graph_extractions(con, source.kb_id, keep_ids)", src)
-        self.assertIn("doc_ids is None and paths.units_file.exists()", src)   # a sample build does not clear the cache
+        # a sample build, and a build that is not published, do not clear the cache
+        self.assertIn("doc_ids is None and should_activate and paths.units_file.exists()", src)
 
     def test_fact_cache_is_pruned_by_the_same_unit_table(self) -> None:
         """The facts cache is content-addressed by unit just like the extraction cache: when a document is deleted
@@ -1750,12 +1751,14 @@ class LLMCacheVersioningTests(unittest.TestCase):
             cols = {r[1] for r in c._con.execute("PRAGMA table_info(responses)").fetchall()}
             self.assertIn("used_by", cols)
             c.close()
-        # Build wiring: set the build id at start, clear it at the end, prune after a full build completes;
-        # incremental append and resume do not prune
+        # Build wiring: set the build id at start, clear it at the end, prune after a full build completes and goes
+        # live; incremental append, resume and a build that is not published do not prune (the last is exercised
+        # end to end in test_graph_candidates)
         src = (Path(__file__).resolve().parents[2] / "app/kb_pipeline/graph/build.py").read_text(encoding="utf-8")
         self.assertIn("LLMCache.build_tag = build_id if not dry_run else None", src)
         self.assertIn("LLMCache.build_tag = None", src)
-        self.assertIn('if not dry_run and doc_ids is None and not incremental and not result.get("resumed_phases"):', src)
+        self.assertIn("if (not dry_run and doc_ids is None and not incremental and should_activate\n"
+                      '                    and not result.get("resumed_phases")):', src)
         self.assertIn("llm_cache.prune_unused(build_id)", src)
 
 
@@ -2638,7 +2641,7 @@ class BuildGateTests(unittest.TestCase):
         with db.connect(state) as con:
             db.upsert_llm(con, name="甲", base_url="http://x/v1", api_key="k", model_id="m")
             src, _ = discovery.enroll(con, mirror, "库")
-            discovery.set_config(con, src.kb_id, {"graph_enabled": True, "graph_llm": {"extract": "甲", "summarize": "甲"},
+            discovery.set_config(con, src.kb_id, {"graph_enabled": True, "graph_llm": {"extract": "甲", "summarize": "甲", "tune": "甲"},
                                                   "graph_entity_types": ["role"], **(config or {})})
         settings = SimpleNamespace(state_db=state, runtime_dir=root, graph_work_dir=root / "graph", mirror_root=mirror,
                                    qdrant_url="http://q", qdrant_api_key="", graph_neo4j_import_after_build=False,
@@ -2806,6 +2809,206 @@ class BuildGateTests(unittest.TestCase):
             out, switched = self._resume(build_mod, settings, source)
             self.assertEqual(switched, [self.VERSION])
 
+    @staticmethod
+    def _hide_registry(settings) -> None:
+        """The registry table disappears (a missing table: the read fails while the rest of the database works)."""
+        with db.connect(settings.state_db) as con:
+            con.execute("ALTER TABLE kb_sources RENAME TO kb_sources_hidden")
+            con.commit()
+
+    @staticmethod
+    def _restore_registry(settings) -> None:
+        with db.connect(settings.state_db) as con:
+            con.execute("ALTER TABLE kb_sources_hidden RENAME TO kb_sources")
+            con.commit()
+
+    def test_the_publish_checks_tell_an_unreadable_registry_from_an_unregistered_kb(self) -> None:
+        """C6: kb_still_active, graph_switched_off and active_schema_entry_for passed any read error as "on" / "no
+        schema". Only "the registry has no such KB" keeps that meaning; a missing table or a lock timeout raises."""
+        import dataclasses
+        from unittest import mock
+
+        from kb_pipeline.graph import schema_flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_mod, settings, source = self._kb(tmp)
+            stranger = dataclasses.replace(source, kb_id="kb_nonexistent")
+            self.assertTrue(build_mod.kb_still_active(settings, "kb_nonexistent"))          # not registered: not blocked
+            self.assertIsNone(schema_flow.active_schema_entry_for(settings, "kb_nonexistent"))
+            self.assertIsNone(build_mod.graph_switched_off(settings, stranger))
+            self.assertIsNone(build_mod.graph_switched_off(settings, source))
+            self._hide_registry(settings)
+            for label, call in (("still active", lambda: build_mod.kb_still_active(settings, source.kb_id)),
+                                ("switched off", lambda: build_mod.graph_switched_off(settings, source)),
+                                ("schema", lambda: schema_flow.active_schema_entry_for(settings, source.kb_id))):
+                with self.assertRaises(schema_flow.RegistryUnreadable, msg=label) as caught:
+                    call()
+                self.assertIn("no such table", str(caught.exception), label)
+                self.assertNotRegex(str(caught.exception), "(?i)paused|turned off", label)
+            self._restore_registry(settings)
+
+            def locked(*a, **kw):
+                raise sqlite3.OperationalError("database is locked")
+
+            with mock.patch.object(db, "connect", locked):
+                for label, call in (("still active", lambda: build_mod.kb_still_active(settings, source.kb_id)),
+                                    ("switched off", lambda: build_mod.graph_switched_off(settings, source)),
+                                    ("schema", lambda: schema_flow.active_schema_entry_for(settings, source.kb_id))):
+                    with self.assertRaisesRegex(schema_flow.RegistryUnreadable, "database is locked", msg=label):
+                        call()
+
+    def test_a_registry_that_cannot_be_read_holds_the_version_back(self) -> None:
+        """C6: a failed read right before publishing used to count as "still on" and the version went live. Now the
+        version is not published: the record ends failed (not cancelled, and nothing says paused or turned off), the
+        aliases are untouched, the finished phases stay, and a resume publishes it once the registry reads again."""
+        from unittest import mock
+
+        from kb_pipeline.graph import schema_flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_mod, settings, source = self._kb(tmp)
+            self._finished_phases(build_mod, settings, source)
+            real_check = build_mod.kb_still_active
+
+            def hide_then_check(settings_, kb_id):     # the registry becomes unreadable right at the publish check
+                self._hide_registry(settings)
+                return real_check(settings_, kb_id)
+
+            with mock.patch.object(build_mod, "kb_still_active", hide_then_check):
+                out, switched = self._resume(build_mod, settings, source)
+            self.assertIsInstance(out, schema_flow.RegistryUnreadable, out)
+            self.assertIn("this version is not published", str(out))
+            self.assertNotRegex(str(out), "(?i)paused|turned off")
+            self.assertEqual(switched, [])
+            self._restore_registry(settings)
+            row, phases = self._account(settings, source.kb_id)
+            self.assertEqual(row["status"], "failed")
+            self.assertNotRegex(str(row["error"]), "(?i)paused|turned off")
+            self.assertEqual(phases, {phase for phase, _label in build_mod.GRAPH_PHASES})
+            out, switched = self._resume(build_mod, settings, source)
+            self.assertIsInstance(out, dict, out)                              # resumed: published from the kept phases
+            self.assertEqual(switched, [self.VERSION])
+            self.assertEqual(self._row(settings, source.kb_id)["status"], "done")
+        # unreadable when the run starts: the build does not start and is not mistaken for a switch-off
+        with tempfile.TemporaryDirectory() as tmp:
+            build_mod, settings, source = self._kb(tmp)
+            self._finished_phases(build_mod, settings, source)
+            real_load = schema_flow.load_config
+            reads: list[str] = []
+
+            def fail_from_second(settings_, kb_id, **kw):
+                reads.append(kb_id)
+                if len(reads) >= 2:          # the start check passes; the read of the active schema fails
+                    raise sqlite3.OperationalError("database is locked")
+                return real_load(settings_, kb_id, **kw)
+
+            with mock.patch.object(schema_flow, "load_config", fail_from_second):
+                out, switched = self._resume(build_mod, settings, source)
+            # the build stops instead of recording a version with no schema id and skipping the endpoint ledger
+            self.assertIsInstance(out, schema_flow.RegistryUnreadable, out)
+            self.assertEqual(switched, [])
+            row = self._row(settings, source.kb_id)
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("database is locked", str(row["error"]))
+            self.assertNotRegex(str(row["error"]), "(?i)paused|turned off")
+
+    def test_a_registry_row_whose_configuration_cannot_be_decoded_holds_the_version_back(self) -> None:
+        """C6: a registered KB whose config_json cannot be decoded was read as an empty configuration, so the build
+        reported the graph as turned off and ended cancelled. It is a read failure like any other: not published,
+        failed, phases kept, and a resume after the configuration is repaired publishes. An empty string is such a
+        row too: every write stores a JSON object, and the strict read used to replace the empty string with {}
+        before decoding it (Codex re-check of batch 1)."""
+        from unittest import mock
+
+        from kb_pipeline.graph import schema_flow
+
+        def set_raw(settings, kb_id, raw):
+            with db.connect(settings.state_db) as con:
+                con.execute("UPDATE kb_sources SET config_json = ? WHERE kb_id = ?", (raw, kb_id))
+                con.commit()
+
+        def raw_config(settings, kb_id):
+            with db.connect(settings.state_db) as con:
+                return con.execute("SELECT config_json FROM kb_sources WHERE kb_id = ?", (kb_id,)).fetchone()[0]
+
+        for damaged in ("{not json", ""):
+            for when in ("before publishing", "at the start"):
+                label = (damaged, when)
+                with tempfile.TemporaryDirectory() as tmp:
+                    build_mod, settings, source = self._kb(tmp)
+                    self._finished_phases(build_mod, settings, source)
+                    good = raw_config(settings, source.kb_id)
+                    if when == "at the start":
+                        set_raw(settings, source.kb_id, damaged)
+                        out, switched = self._resume(build_mod, settings, source)
+                    else:
+                        real_check = build_mod.kb_still_active
+
+                        def damage_then_check(settings_, kb_id):
+                            set_raw(settings, kb_id, damaged)
+                            return real_check(settings_, kb_id)
+
+                        with mock.patch.object(build_mod, "kb_still_active", damage_then_check):
+                            out, switched = self._resume(build_mod, settings, source)
+                    self.assertIsInstance(out, schema_flow.RegistryUnreadable, (label, out))
+                    self.assertIn("cannot be decoded", str(out), label)
+                    self.assertNotRegex(str(out), "(?i)paused|turned off", label)
+                    self.assertEqual(switched, [], label)
+                    row, phases = self._account(settings, source.kb_id)
+                    if when == "at the start":
+                        # F22: with no default model the model slots are read first, so the run is refused before it
+                        # begins: the earlier record keeps its state and its phases (it used to get that far only
+                        # because the test registry's lone model stood in for the unreadable selection)
+                        self.assertNotEqual(row["status"], "done", label)
+                    else:
+                        self.assertEqual(row["status"], "failed", label)
+                        self.assertNotRegex(str(row["error"]), "(?i)paused|turned off", label)
+                    self.assertEqual(phases, {phase for phase, _label in build_mod.GRAPH_PHASES}, label)
+                    set_raw(settings, source.kb_id, good)                   # repaired: the resume publishes
+                    out, switched = self._resume(build_mod, settings, source)
+                    self.assertIsInstance(out, dict, (label, out))
+                    self.assertEqual(switched, [self.VERSION], label)
+            # a resume started after the damage reads the source from the registry (a new process): it reads as
+            # "graph off", and the refusal says the row cannot be decoded instead
+            with tempfile.TemporaryDirectory() as tmp:
+                from kb_pipeline import discovery
+
+                build_mod, settings, source = self._kb(tmp)
+                self._finished_phases(build_mod, settings, source)
+                good = raw_config(settings, source.kb_id)
+                set_raw(settings, source.kb_id, damaged)
+                reread = discovery.enrolled_sources(settings.state_db, settings.mirror_root)[source.kb_id]
+                self.assertFalse(reread.graph_enabled)
+                out, switched = self._resume(build_mod, settings, reread)
+                self.assertIsInstance(out, schema_flow.RegistryUnreadable, (damaged, out))
+                self.assertNotIn("graph_enabled=false", str(out))
+                self.assertEqual(switched, [])
+                set_raw(settings, source.kb_id, good)
+                out, switched = self._resume(build_mod, settings, discovery.enrolled_sources(settings.state_db, settings.mirror_root)[source.kb_id])
+                self.assertEqual(switched, [self.VERSION])
+        # an object without graph_enabled is a configuration: it means the defaults, and the graph is off by default
+        # (the model slots stay chosen: with no default model, F22, an empty object is refused at the model check)
+        with tempfile.TemporaryDirectory() as tmp:
+            build_mod, settings, source = self._kb(tmp)
+            self._finished_phases(build_mod, settings, source)
+            set_raw(settings, source.kb_id, json.dumps({"graph_llm": {"extract": "甲", "summarize": "甲", "tune": "甲"}}))
+            out, switched = self._resume(build_mod, settings, source)
+            self.assertIsInstance(out, build_mod.GraphBuildCalledOff)
+            self.assertIn("turned off", str(out))
+            self.assertEqual(switched, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            from kb_pipeline import discovery
+
+            build_mod, settings, source = self._kb(tmp)
+            with db.connect(settings.state_db) as con:
+                for raw, error in (("[1, 2]", "not an object"), ("", "cannot be decoded")):
+                    set_raw(settings, source.kb_id, raw)
+                    self.assertEqual(discovery.get_config(con, source.kb_id), {}, raw)  # lenient readers as before
+                    with self.assertRaisesRegex(ValueError, error, msg=raw):
+                        discovery.get_config(con, source.kb_id, strict=True)
+                set_raw(settings, source.kb_id, "{}")
+                self.assertEqual(discovery.get_config(con, source.kb_id, strict=True), {})
+
     def _account(self, settings, kb_id: str):
         row = self._row(settings, kb_id)
         with db.connect(settings.state_db) as con:
@@ -2938,6 +3141,7 @@ class BuildGateTests(unittest.TestCase):
                         mock.patch.object(cli, "evaluate_rebuild", side_effect=lambda s, *, source_key, source: {
                             "source": source_key, "graph_enabled": True, "due": True, "reason": "interval"}), \
                         mock.patch.object(cli, "_rebuild_blocked", return_value=None), \
+                        mock.patch.object(cli, "llm_ready", return_value=None), \
                         mock.patch("kb_pipeline.graph.schema_flow.resuggest_for_rebuild",
                                    side_effect=lambda settings_, source_, **kw: (source_, None)), \
                         mock.patch.object(cli, "build_graph", side_effect=build):
@@ -3891,7 +4095,8 @@ class ExpansionRelevanceTests(unittest.TestCase):
         out, _, recall = self._run({"r-skill": [1.0, 0.0, 0.0, 0.0], "r-years": [0.0, 1.0, 0.0, 0.0]}, [1.0, 0.0, 0.0, 0.0])
         rels = {r["id"]: r for r in out["relations"]}
         self.assertEqual(set(rels), {"r-skill"})
-        self.assertAlmostEqual(rels["r-skill"]["score"], 0.9 / 3 * 3.0 / 10.0, places=4)   # 分数仍按强度算(种子分 / 3 × 强度 / 10),相关度不乘进去
+        # 分数仍按强度算(种子分 / 3 × 强度 / 10),相关度不乘进去;问题点了 DSE 的名,种子分是它自己的相似度加名字匹配的加分
+        self.assertAlmostEqual(rels["r-skill"]["score"], (0.9 + recall.LEXICAL_MATCH_BONUS) / 3 * 3.0 / 10.0, places=4)
 
 
 class GraphVectorWriteTests(unittest.TestCase):
@@ -4102,6 +4307,10 @@ class StoreIndexTests(unittest.TestCase):
                 filters.append(scroll_filter)
                 return [], None
 
+            def query_points(self, collection_name, query, limit, with_payload, query_filter=None, **kw):
+                filters.append(query_filter)
+                return SimpleNamespace(points=[])
+
             def set_payload(self, collection_name, payload, points, **kw):
                 filters.append(points)
 
@@ -4124,10 +4333,13 @@ class StoreIndexTests(unittest.TestCase):
         q, filters = self._recording_q()
         recall.lexical_seeds(q, "graph_1_entity", "graph_1_relation", "tAS 的最小值是多少")
         recall.spec_seeds(q, "graph_1_spec", None, "tAS 的最小值是多少")
+        # with a question vector: lookups by relevance inside the same filters, and the named subject's facts
+        recall.lexical_seeds(q, "graph_1_entity", "graph_1_relation", "tAS 的最小值是多少", vector=[0.1])
+        recall.spec_seeds(q, "graph_1_spec", [0.1], "tAS 的最小值是多少")
         filters.append(recall.seed_filter())
         used = set().union(*(self._keys(f) for f in filters if f is not None))
-        self.assertEqual(used, {"title", "aliases", "external_ids", "source", "target", "symbol", "property", "boilerplate", "reference",
-                                "doc_status"})
+        self.assertEqual(used, {"title", "aliases", "external_ids", "source", "target", "symbol", "property", "subject", "boilerplate",
+                                "reference", "doc_status"})
         self.assertEqual(set(GRAPH_PAYLOAD_INDEX_FIELDS), used | {"superseded_by"})  # retained for older readers
         created: list[str] = []
         fake = SimpleNamespace(

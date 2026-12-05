@@ -632,11 +632,8 @@ _SAME_RE = re.compile(r"^\s*(\d+)\s*[\.:：\)]\s*(same|broader|narrower|differen
 
 
 def render_hyponym_batch(pairs: list[tuple[int, int]], entities: list[dict[str, Any]]) -> str:
-    """Second-pass judgement (pairs the model answered alias): only the same thing counts as same; one being a kind
-    / part / manifestation / consequence / risk of the other does not. The "… are never same" sentence is task
-    definition, not redundancy: after 88d3e91 removed it, the papers KB re-check went from withdrawing 13 pairs to
-    4 (pairs like Demo / Demo phase merged again); restored 2026-09-08 by user decision. Symbol / polarity pairs
-    are already blocked in code and are not repeated in the first-pass prompt."""
+    """Recheck proposed aliases for identity. A category, part, consequence or risk is distinct
+    from its referent. Symbol and polarity conflicts are filtered before this prompt."""
     lines = [
         "Two names below were judged to be aliases of the same thing. Check that judgement strictly.",
         "For each numbered pair answer with one word: `same` only if both names denote exactly the same thing (a synonym, an "
@@ -725,19 +722,29 @@ def _ordered_union(groups: list[list[Any]]) -> list[Any]:
 
 
 def _absorb_descriptions(slot: dict[str, Any], row: dict[str, Any]) -> None:
-    """Merge row's descriptions, each with its source label, into slot (deduplicated, order kept). The two lists
-    are aligned by index and the summary takes the source by index: a description without a label (attribute
-    rows, inferred edges) gets an empty dict as a placeholder so the labels after it do not shift."""
-    descriptions, sources = slot["descriptions"], slot["description_sources"]
-    sources.extend({} for _ in range(len(descriptions) - len(sources)))
-    seen = set(descriptions)
-    own = list(row.get("description_sources") or [])
-    for i, d in enumerate(row.get("descriptions") or ([row["description"]] if row.get("description") else [])):
-        d = str(d).strip()
-        if d and d not in seen:
-            seen.add(d)
-            descriptions.append(d)
-            sources.append(dict(own[i]) if i < len(own) and isinstance(own[i], dict) else {})
+    """Merge row's descriptions, each with its source label, into slot (deduplicated by text, order kept). The two
+    lists are aligned by index and the summary takes the source by index: a description without a label (attribute
+    rows, inferred edges) gets an empty dict as a placeholder so the labels after it do not shift. A text slot already
+    has from another source keeps that source too (description_also), so it stands while either is current."""
+    from .descriptions import absorb_descriptions
+    absorb_descriptions(slot, row)
+
+
+def absorb_edge(slot: dict[str, Any], rel: dict[str, Any]) -> None:
+    """Two edges that are one assertion (same ends, predicate and qualifier): their evidence adds up in `slot`."""
+    slot["strength_sum"] = round(float(slot.get("strength_sum") or 0) + float(rel.get("strength_sum") or 0), 3)
+    slot["evidence"] = int(slot.get("evidence") or 0) + int(rel.get("evidence") or 0)
+    _absorb_descriptions(slot, rel)
+    slot["unit_ids"] = _ordered_union([list(slot.get("unit_ids") or []), list(rel.get("unit_ids") or [])])
+    slot["doc_ids"] = _ordered_union([list(slot.get("doc_ids") or []), list(rel.get("doc_ids") or [])])
+    slot["valid_from"], slot["valid_until"] = merged_period(slot, rel)
+    slot["type_violation"] = bool(slot.get("type_violation")) and bool(rel.get("type_violation"))
+    slot["boilerplate"] = bool(slot.get("boilerplate")) and bool(rel.get("boilerplate"))
+    slot["reference"] = bool(slot.get("reference")) and bool(rel.get("reference"))
+    if rel.get("rule_edge"):
+        slot["rule_edge"] = True        # a reference the rules read off the text, whoever else states it too (F19)
+    kinds = {str(slot.get("evidence_kind") or "body"), str(rel.get("evidence_kind") or "body")}
+    slot["evidence_kind"] = "body" if "body" in kinds else ("listing" if "listing" in kinds else "boilerplate")
 
 
 def merge_entities(
@@ -766,6 +773,9 @@ def merge_entities(
         ext_of[idx] = {str(x.get("scheme") or ""): str(x.get("value") or "") for x in (e.get("external_ids") or [])
                        if isinstance(x, dict) and x.get("value")}
     blocked = 0
+    # B6: why a pair was not joined; external_id_conflicts_blocked stays the total for existing readers, though most
+    # of what it counted were abbreviation guards, not external ids
+    blocked_by = {"identity": 0, "abbreviation_conflict": 0, "abbreviation_unsupported": 0, "external_id": 0, "forbidden": 0}
     forbid_partners: dict[str, set[str]] = {}
     for pair in forbidden or ():
         a_key, b_key = tuple(pair)
@@ -784,22 +794,29 @@ def merge_entities(
             continue
         if require_compatible_identity and identity_of[ri] != identity_of[rj]:
             blocked += 1
+            blocked_by["identity"] += 1
             continue
         if require_compatible_identity:
             left, right = claims_of[ri], claims_of[rj]
             conflicting = any(len(left[k] | right[k]) > 1 for k in left.keys() & right.keys())
             etype, scope = str(entities[i].get("type") or ""), str(entities[i].get("scope") or "")
+            # A bare abbreviation (VIH, LLM) that this type and scope use for more than one full name joins a side that
+            # states one only when it states the same full name itself (F8): explicit agreement is the evidence; a
+            # bare one says nothing about which meaning it has. Claims that disagree are a conflict either way
             unsupported = any((etype, scope, short) in ambiguous
-                              for short in (bare_of[ri] & right.keys()) | (bare_of[rj] & left.keys()))
+                              for short in ((bare_of[ri] - left.keys()) & right.keys()) | ((bare_of[rj] - right.keys()) & left.keys()))
             if conflicting or unsupported:
                 blocked += 1
+                blocked_by["abbreviation_conflict" if conflicting else "abbreviation_unsupported"] += 1
                 continue
         a, b = ext_of.get(ri) or {}, ext_of.get(rj) or {}
         if any(scheme in b and b[scheme] != value for scheme, value in a.items()):
             blocked += 1
+            blocked_by["external_id"] += 1
             continue
         if forbid_partners and any(forbid_partners.get(k, set()) & keys_of[rj] for k in keys_of[ri]):
             blocked += 1
+            blocked_by["forbidden"] += 1
             continue
         uf.union(i, j)
         root = uf.find(i)
@@ -824,6 +841,7 @@ def merge_entities(
                                     len(str(entities[i].get("title") or "")), str(entities[i].get("key") or "")))
         head = dict(entities[members[0]])
         head["descriptions"], head["description_sources"] = [], []
+        head.pop("description_also", None)
         for i in members:
             _absorb_descriptions(head, entities[i])
         head["description"] = ""
@@ -870,30 +888,19 @@ def merge_entities(
             src, dst = dst, src
         key = (src, dst, predicate, relation_qualifier(rel))
         if key in edges:
-            slot = edges[key]
-            slot["strength_sum"] = round(float(slot.get("strength_sum") or 0) + float(rel.get("strength_sum") or 0), 3)
-            slot["evidence"] = int(slot.get("evidence") or 0) + int(rel.get("evidence") or 0)
-            _absorb_descriptions(slot, rel)
-            slot["unit_ids"] = _ordered_union([list(slot.get("unit_ids") or []), list(rel.get("unit_ids") or [])])
-            slot["doc_ids"] = _ordered_union([list(slot.get("doc_ids") or []), list(rel.get("doc_ids") or [])])
-            slot["valid_from"], slot["valid_until"] = merged_period(slot, rel)
-            slot["type_violation"] = bool(slot.get("type_violation")) and bool(rel.get("type_violation"))
-            slot["boilerplate"] = bool(slot.get("boilerplate")) and bool(rel.get("boilerplate"))
-            slot["reference"] = bool(slot.get("reference")) and bool(rel.get("reference"))
-            kinds = {str(slot.get("evidence_kind") or "body"), str(rel.get("evidence_kind") or "body")}
-            slot["evidence_kind"] = "body" if "body" in kinds else ("listing" if "listing" in kinds else "boilerplate")
+            absorb_edge(edges[key], rel)
         else:
             row = dict(rel)
             row["source_key"], row["target_key"] = src, dst
             row["source"], row["target"] = title_of.get(src, row.get("source")), title_of.get(dst, row.get("target"))
-            row["descriptions"] = list(rel.get("descriptions") or [])
-            row["description_sources"] = [dict(s) if isinstance(s, dict) else {} for s in (rel.get("description_sources") or [])]
+            from .descriptions import copy_descriptions
+            copy_descriptions(row, rel)
             edges[key] = row
     if canonical_out is not None:
         canonical_out.update(canonical_of)
     stats = {
         "entities_before": len(entities), "entities_after": len(merged), "merged_away": merged_away,
-        "external_id_conflicts_blocked": blocked,
+        "external_id_conflicts_blocked": blocked, "blocked_by": blocked_by,
         "relationships_before": len(relations), "relationships_after": len(edges),
         "self_loops_dropped": self_loops, "groups": sum(1 for m in groups.values() if len(m) > 1),
     }
@@ -939,6 +946,20 @@ def _merge_log(entities: list[dict[str, Any]], key_of: list[str], canonical_of: 
     return log
 
 
+def unordered_pairs(pairs: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Candidate pairs as unordered pairs, first occurrence first (B5). The candidate routes order a pair differently
+    (the lexical route by title, the vector route by index), so the same two entities could be judged twice, a yes
+    and a no could both count, and the route and the prior verdict attached to the wrong copy."""
+    seen: set[tuple[int, int]] = set()
+    out: list[tuple[int, int]] = []
+    for i, j in pairs:
+        pair = (i, j) if i < j else (j, i)
+        if i != j and pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
 def resolve(client: ChatClient, entities: list[dict[str, Any]], relations: list[dict[str, Any]], *,
             progress: Callable[[int, int], None] | None = None,
             embed: Callable[[list[str]], list[list[float]]] | None = None,
@@ -955,16 +976,19 @@ def resolve(client: ChatClient, entities: list[dict[str, Any]], relations: list[
     判过的对照上一版回放(并过的照并、否过的照否),只把没判过的候选对(牵涉新实体的)送去判同;
     上一版并掉的对即使这一版没再进候选也照旧并 —— 归并结论不随并入次数漂移,整库重建时才全部重判。
     返回的 stats 里带 _map / _judged(这一版的结论,供下一版回放),调用方取走后再落 manifest。"""
+    raw_reasons: dict[tuple[int, int], str] = {}
+    auto = unordered_pairs(auto_merge_pairs(entities, raw_reasons))
     auto_reasons: dict[tuple[int, int], str] = {}
-    auto = auto_merge_pairs(entities, auto_reasons)
+    for (i, j), reason in raw_reasons.items():
+        auto_reasons.setdefault((min(i, j), max(i, j)), reason)
     auto_set = set(auto)
-    lexical = [p for p in candidate_pairs(entities, type_words=type_words) if p not in auto_set]
+    lexical = [p for p in unordered_pairs(candidate_pairs(entities, type_words=type_words)) if p not in auto_set]
     pairs = list(lexical)
     embedded: list[tuple[int, int]] = []
     if embed is not None:
         try:
             known = set(pairs) | auto_set
-            embedded = [p for p in embedding_candidates(entities, embed) if p not in known]
+            embedded = [p for p in unordered_pairs(embedding_candidates(entities, embed)) if p not in known]
         except Exception as exc:   # an unavailable embedding service only loses this candidate route, not the build
             print(f"[graph] embedding candidates skipped: {exc!r}", flush=True)
             embedded = []
@@ -992,10 +1016,21 @@ def resolve(client: ChatClient, entities: list[dict[str, Any]], relations: list[
         for merged_key, canonical in prior_map.items():
             i, j = index.get(canonical), index.get(merged_key)
             if i is not None and j is not None and i != j:
-                replayed_yes.append((i, j))
+                replayed_yes.append((min(i, j), max(i, j)))
+        # pairs judged the same that a separation held apart last time: replayed as the same, so they stay apart
+        # while the separation stands (the forbidden pairs hold them) and join once it is revoked
+        prior_held = {frozenset((str(a), str(b))) for a, b in (prior.get("held_apart") or []) if str(a) != str(b)}
+        for pair_keys in prior_held:
+            a, b = tuple(pair_keys)
+            i, j = index.get(a), index.get(b)
+            if i is not None and j is not None and (min(i, j), max(i, j)) not in replayed_yes:
+                replayed_yes.append((min(i, j), max(i, j)))
         fresh: list[tuple[int, int]] = []
         for i, j in pairs:
             pair_keys = frozenset((key_of[i], key_of[j]))
+            if pair_keys in prior_held:
+                stats["replayed_pairs"] += 1
+                continue
             if pair_keys in prior_judged:
                 stats["replayed_pairs"] += 1
                 judged_keys.add(pair_keys)
@@ -1109,7 +1144,15 @@ def resolve(client: ChatClient, entities: list[dict[str, Any]], relations: list[
                                                                     forbidden=forbidden, require_compatible_identity=True)
     stats.update(merge_stats)
     stats["_map"] = canonical_of
-    stats["_judged"] = sorted(sorted(p) for p in judged_keys if len(p) == 2)
+    # A pair judged the same that a separation kept apart is not a judged "no": the next append would replay it as
+    # one and keep the two apart after the separation is revoked or goes stale. It is left to be judged again
+    canon_now = lambda k: canonical_of.get(k, k)
+    separated = {frozenset((canon_now(a), canon_now(b))) for a, b in (tuple(p) for p in forbidden or ())
+                 if canon_now(a) != canon_now(b)}
+    held_apart = {frozenset((key_of[i], key_of[j])) for i, j in yes_pairs
+                  if frozenset((canon_now(key_of[i]), canon_now(key_of[j]))) in separated}
+    stats["_judged"] = sorted(sorted(p) for p in judged_keys - held_apart if len(p) == 2)
+    stats["_held_apart"] = sorted(sorted(p) for p in held_apart if len(p) == 2)
     stats["_log"] = _merge_log(entities, key_of, canonical_of, evidence)
     stats["_rejected"] = rejected
     return merged_entities, merged_relations, stats

@@ -583,6 +583,20 @@ def finish_graph_build(
     )
 
 
+def cancel_running_graph_build(con: sqlite3.Connection, graph_build_id: str, *, error: str | None) -> bool:
+    """The terminal state written for a build whose process is confirmed dead without having written its own (the
+    fallback of a forced stop): status, finish time and reason only, as the reaper does for a dead record. The counts,
+    the corpus hash, the output directory and the manifest stay as the build wrote them, since a resume of the same
+    version decides by them; finish_graph_build wrote them empty, and the resume redid every phase (C15). Only a
+    record still running is touched: the process may have written its own terminal state since it was read (a
+    SIGTERM handler finishing late), and that one stands. Returns whether the record was updated."""
+    cur = con.execute(
+        "UPDATE graph_builds SET status = 'cancelled', finished_at = ?, error = ? "
+        "WHERE graph_build_id = ? AND status = 'running'",
+        (now_ts(), error, graph_build_id))
+    return cur.rowcount > 0
+
+
 def update_graph_build_manifest(con: sqlite3.Connection, graph_build_id: str, manifest: dict[str, Any] | None) -> None:
     """Manifest only: results that exist only after the build was recorded as done (version GC, cache pruning)
     are added to it; the status and the finish time stay as they are."""
@@ -599,9 +613,9 @@ def replace_graph_build_chunks(
     con.executemany(
         """
         INSERT OR REPLACE INTO graph_build_chunks(
-          graph_build_id, point_id, chunk_uid, doc_id, content_version, text_sha
+          graph_build_id, point_id, chunk_uid, doc_id, content_version, text_sha, rel_path
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             (
@@ -611,6 +625,7 @@ def replace_graph_build_chunks(
                 str(chunk.get("doc_id") or ""),
                 str(chunk.get("content_version") or ""),
                 (str(chunk.get("text_sha")) if chunk.get("text_sha") else None),
+                str(chunk.get("rel_path") or ""),
             )
             for chunk in chunks
             if chunk.get("point_id")
@@ -653,8 +668,8 @@ def graph_build_chunk_refs(con: sqlite3.Connection, graph_build_id: str) -> list
         for row in con.execute(
             # text_sha has to come along: a resumed build recomputes the corpus fingerprint from this ledger at
             # the end; without it the result differs from the one recorded at the start and the build cannot be
-            # resumed once more (2026-09-29 audit)
-            "SELECT point_id, chunk_uid, doc_id, content_version, text_sha "
+            # resumed once more (2026-09-29 audit). So does rel_path, which the document status is matched by (C5)
+            "SELECT point_id, chunk_uid, doc_id, content_version, text_sha, COALESCE(rel_path, '') AS rel_path "
             "FROM graph_build_chunks WHERE graph_build_id = ? ORDER BY doc_id, chunk_uid",
             (graph_build_id,),
         )
@@ -726,27 +741,50 @@ def latest_successful_graph_build(
     *,
     kind: str | None = None,
     exclude_samples: bool = True,
+    published_only: bool = True,
 ) -> sqlite3.Row | None:
     """The most recent successful graph build. kind="full" only considers full-rebuild versions (the
     baseline of the rebuild policy); exclude_samples skips trial builds (those whose manifest carries a
-    doc_filter): they never switch the alias and do not represent the current graph."""
-    rows = con.execute(
-        """
-        SELECT *
-        FROM graph_builds
-        WHERE source_key = ? AND status = 'done'
-        ORDER BY finished_at DESC, started_at DESC
-        LIMIT 100
-        """,
-        (source_key,),
-    ).fetchall()
-    for row in rows:
-        if kind and str(row["build_kind"] or "full") != kind:
-            continue
-        if exclude_samples and _is_sample_build(row):
-            continue
-        return row
-    return None
+    doc_filter): they never switch the alias and do not represent the current graph. published_only skips
+    builds that were not meant to switch the aliases (intent.publish false: `graph build --no-activate-aliases`):
+    such a version is not the live graph either, and taking it as the baseline made the next append measure the
+    corpus against a graph nobody reads, and miss the documents added since the live one (C16(a)). Records from
+    before the intent was written count as published."""
+    # Read in pages until a row qualifies: a fixed window of the 100 newest rows missed the published baseline once
+    # 100 newer trial builds or candidates were kept (2026-12-02 joint review, item 8). rowid only orders rows that
+    # finished and started in the same second, so the pages do not overlap
+    page, offset = 100, 0
+    while True:
+        rows = con.execute(
+            """
+            SELECT *
+            FROM graph_builds
+            WHERE source_key = ? AND status = 'done'
+            ORDER BY finished_at DESC, started_at DESC, rowid DESC
+            LIMIT ? OFFSET ?
+            """,
+            (source_key, page, offset),
+        ).fetchall()
+        for row in rows:
+            if kind and str(row["build_kind"] or "full") != kind:
+                continue
+            if exclude_samples and _is_sample_build(row):
+                continue
+            if published_only and not _is_published_build(row):
+                continue
+            return row
+        if len(rows) < page:
+            return None
+        offset += page
+
+
+def _is_published_build(row: sqlite3.Row) -> bool:
+    try:
+        manifest = json.loads(row["manifest_json"] or "{}")
+    except (TypeError, ValueError):
+        return True
+    intent = manifest.get("intent") if isinstance(manifest, dict) else None
+    return not isinstance(intent, dict) or intent.get("publish") is not False
 
 
 def _is_sample_build(row: sqlite3.Row) -> bool:
@@ -902,7 +940,9 @@ def prune_graph_builds(con: sqlite3.Connection, kb_id: str, *, keep_versions: It
         "FROM graph_builds WHERE kb_id = ?",
         (kb_id,)).fetchall()
     ts = lambda r: int(r["finished_at"] or r["started_at"] or 0)
-    done = [r for r in rows if str(r["status"]) == "done" and not _is_sample_build(r)]
+    # the baselines are published builds, as latest_successful_graph_build reads them: a newer build that was not
+    # published (a candidate, a trial with --no-activate-aliases) must not push the live version's record out (C16(a))
+    done = [r for r in rows if str(r["status"]) == "done" and not _is_sample_build(r) and _is_published_build(r)]
     latest_done = max(done, key=ts, default=None)
     last_full = max((r for r in done if str(r["build_kind"] or "full") == "full"), key=ts, default=None)
     floor_ts = int(last_full["started_at"] or 0) if last_full is not None else 0
@@ -1452,6 +1492,7 @@ _JOBS_MIGRATIONS = (
     "ALTER TABLE llm_registry ADD COLUMN max_input_tokens INTEGER",
     "ALTER TABLE llm_registry ADD COLUMN multimodal INTEGER",
     "ALTER TABLE llm_registry ADD COLUMN concurrency INTEGER",
+    "ALTER TABLE llm_registry ADD COLUMN display_name TEXT",
     # 建图进程身份:进程被杀/断电后,running 行靠它判定陈旧并回收
     "ALTER TABLE graph_builds ADD COLUMN worker_host TEXT",
     "ALTER TABLE graph_builds ADD COLUMN worker_pid INTEGER",
@@ -1486,6 +1527,10 @@ _JOBS_MIGRATIONS = (
     # there are no false positives.
     "ALTER TABLE chunks ADD COLUMN text_sha TEXT",
     "ALTER TABLE graph_build_chunks ADD COLUMN text_sha TEXT",
+    # The document a chunk of the build ledger belongs to, by path: the effective document status (the corrections'
+    # documents rules) is matched by path, and a resumed build reads its corpus from this ledger (C5). Old rows are
+    # NULL and read as an empty path, as before
+    "ALTER TABLE graph_build_chunks ADD COLUMN rel_path TEXT",
 )
 
 
@@ -2366,12 +2411,15 @@ def active_chunk_refs(con: sqlite3.Connection, collection: str) -> list[dict[str
     SQLite anyway: the chunks table has point_id / chunk_uid / content_version, and doc_id is composed
     from kb_id:file_key in files (the same formula written into the payload). Taking it from here is
     much faster, and the graph build no longer depends on Qdrant being online.
-    """
+
+    rel_path is the document's path, which the effective document status is matched by (the corrections'
+    documents rules). It was missing, every caller read an empty path, and no document ever went out of scope
+    by date or by rule (C5). It is not part of the corpus fingerprint (source_snapshot_hash)."""
     rows = con.execute(
         """
         SELECT c.point_id AS point_id, c.chunk_uid AS chunk_uid,
                c.content_version AS content_version, c.text_sha AS text_sha,
-               f.kb_id AS kb_id, f.file_key AS file_key
+               f.kb_id AS kb_id, f.file_key AS file_key, f.rel_path AS rel_path
         FROM chunks c
         JOIN files f ON f.file_id = c.file_id
         WHERE c.collection = ? AND c.status = 'active'
@@ -2385,6 +2433,7 @@ def active_chunk_refs(con: sqlite3.Connection, collection: str) -> list[dict[str
             "doc_id": f"{row['kb_id']}:{row['file_key']}",
             "content_version": str(row["content_version"]),
             "text_sha": str(row["text_sha"] or ""),
+            "rel_path": str(row["rel_path"] or ""),
         }
         for row in rows
         if row["point_id"]

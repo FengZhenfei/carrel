@@ -68,17 +68,37 @@ def is_upper_name(value: Any) -> bool:
 
 
 # 事件之间的核心关系:模式里有事件类型就自动带上,不占归纳出来的谓词名额。follows 归一成反向的 precedes。
+# R1 (2026-11-26): a process can stand where an event does (a stage of a procedure precedes the next, a process
+# causes an event or another process); an induced predicate of the same name keeps its own ends (normalize_model)
 EVENT_PREDICATES = (
-    {"name": "precedes", "description": "the source event happened before the target event",
-     "source_parents": ["event"], "target_parents": ["event"]},
-    {"name": "concurrent_with", "description": "the two events happened at the same time or overlapped",
-     "source_parents": ["event"], "target_parents": ["event"]},
-    {"name": "causes", "description": "the source event or process brought about the target event",
-     "source_parents": ["event", "process"], "target_parents": ["event"]},
+    {"name": "precedes", "description": "the source event or process happened before the target event or process",
+     "source_parents": ["event", "process"], "target_parents": ["event", "process"]},
+    {"name": "concurrent_with", "description": "the two events or processes happened at the same time or overlapped",
+     "source_parents": ["event", "process"], "target_parents": ["event", "process"]},
+    {"name": "causes", "description": "the source event or process brought about the target event or process",
+     "source_parents": ["event", "process"], "target_parents": ["event", "process"]},
     {"name": "results_in", "description": "the source event or process produced the target outcome: a decision, a document, a thing or a state",
      "source_parents": ["event", "process"], "target_parents": ["*"]},
 )
 INVERSE_PREDICATES = {"follows": "precedes", "preceded_by": "precedes", "caused_by": "causes", "result_of": "results_in"}
+
+# Add these structural predicates during label induction, outside the induced quota, so a new schema can
+# express dependency and composition. Uploaded and stored versions keep their original predicates and ends.
+# Composition is a part of a whole, not belonging to a group, as the topic pages read it below: the first wording named
+# "member" among the parts (Codex's review). A stricter wording tried the same day ("a structural part ... subsystem,
+# chapter", and based_on "a move from one to the other is not this") lost recall on the frozen version: the targets
+# went from 22 to 15 of 44 against the first wording run beside it, the based_on ones from 15 to 8 of 16
+STRUCTURAL_PREDICATES = (
+    {"name": "based_on", "description": "the source is built on, derived from or extends the target: a product, method, "
+                                        "model, framework or version developed on top of another",
+     "source_parents": ["*"], "target_parents": ["*"]},
+    {"name": "part_of", "description": "the source is a component, module or section of the target whole (a person or an "
+                                       "organisation belonging to a group is not a part of it)",
+     "source_parents": ["*"], "target_parents": ["*"]},
+    {"name": "has_part", "description": "the target is a component, module or section of the source whole (the members "
+                                        "of a group or organisation are not its parts)",
+     "source_parents": ["*"], "target_parents": ["*"]},
+)
 
 # 组成关系:谓词是各库归纳出来的(has_component、composed_of、part_of……),按名字认两个方向。主体页按它汇总
 # 各组成部分的事实(compile)。归属类(belongs_to、member_of)不算:人属于部门不是部门的组成部分
@@ -86,6 +106,69 @@ WHOLE_TO_PART_PREDICATES = frozenset({
     "has_part", "has_parts", "has_component", "has_components", "has_module", "has_modules", "has_subsystem", "has_subsystems",
     "composed_of", "consists_of", "comprises", "contains", "includes", "made_of", "made_up_of"})
 PART_TO_WHOLE_PREDICATES = frozenset({"part_of", "component_of", "module_of", "subsystem_of"})
+
+
+BROAD_COMPOSITION_PREDICATES = frozenset({"contains", "includes"})
+
+
+def add_structural_predicates(model: dict[str, Any]) -> list[str]:
+    """Give a newly induced version the structural predicates it lacks (STRUCTURAL_PREDICATES), in place; returns the
+    names added. Only the label induction calls it. A predicate of the same name in the version stays as it is. A
+    composition predicate added next to the version's own composition predicates (by name, both directions; the broad
+    contains / includes aside) takes their ends, swapped where the direction is the other one, so an added inverse
+    cannot let through what the version's own one does not (part_of(Widget, Device) gives has_part(Device, Widget)).
+    Ends are open where the version has no composition predicate, or one with open ends (an induced composition
+    predicate has been widened to any type by then, widen_composition)."""
+    preds = model.setdefault("predicates", [])
+    have = {normalize_predicate_name(p.get("name")) for p in preds}
+    wholes: set[str] = set()
+    parts: set[str] = set()
+    for p in preds:
+        name = normalize_predicate_name(p.get("name"))
+        if name in BROAD_COMPOSITION_PREDICATES:
+            continue
+        src, tgt = list(p.get("source_parents") or ["*"]), list(p.get("target_parents") or ["*"])
+        if name in WHOLE_TO_PART_PREDICATES:
+            wholes.update(src)
+            parts.update(tgt)
+        elif name in PART_TO_WHOLE_PREDICATES:
+            parts.update(src)
+            wholes.update(tgt)
+
+    def side(ends: set[str]) -> list[str]:
+        return ["*"] if not ends or "*" in ends else sorted(ends)
+
+    added = []
+    for core in STRUCTURAL_PREDICATES:
+        if core["name"] in have:
+            continue
+        if core["name"] == "part_of":
+            src, tgt = side(parts), side(wholes)
+        elif core["name"] == "has_part":
+            src, tgt = side(wholes), side(parts)
+        else:
+            src, tgt = list(core["source_parents"]), list(core["target_parents"])
+        preds.append({**core, "source_parents": src, "target_parents": tgt, "multivalued": True, "core": True})
+        added.append(core["name"])
+    return added
+
+def widen_composition(model: dict[str, Any]) -> list[str]:
+    """Widen the endpoints of induced composition predicates so heterogeneous whole-part pairs are valid.
+    Keep uploaded LinkML constraints intact. Update the model in place and return the widened predicates."""
+    widened = []
+    for p in model.get("predicates") or []:
+        if p.get("core") or p.get("hard"):         # a hard constraint keeps the ends it was given
+            continue
+        name = normalize_predicate_name(p.get("name"))
+        # contains and includes are composition by name but broader in use (a report includes a recommendation, a
+        # table contains a value): they keep their induced ends, whose type gate is what checks them
+        if name in BROAD_COMPOSITION_PREDICATES:
+            continue
+        if name in WHOLE_TO_PART_PREDICATES or name in PART_TO_WHOLE_PREDICATES:
+            if p.get("source_parents") != ["*"] or p.get("target_parents") != ["*"]:
+                widened.append(str(p.get("name")))
+            p["source_parents"], p["target_parents"] = ["*"], ["*"]
+    return widened
 
 
 def composition_ends(predicate: Any, source_key: str, target_key: str) -> tuple[str, str] | None:
@@ -182,7 +265,8 @@ def _ends(value: Any, types: dict[str, str]) -> list[str]:
 def normalize_model(raw: dict[str, Any] | None) -> tuple[dict[str, Any], list[str]]:
     """把归纳结果或 LinkML 读出来的模式字典规范化;返回 (model, 警告)。硬错误抛 SchemaError。
     规则:类型名去重(大小写不敏感,保留首次写法)、is_a 只能指向上层类或表内类型且不能成环、作用域不认识的
-    按上层默认、谓词名 lower_snake 并去掉兜底的 related_to;有事件类型就补上事件核心关系。"""
+    按上层默认、谓词名 lower_snake 并去掉兜底的 related_to;有事件类型就补上事件核心关系。结构关系不在这里补
+    (读回、重选、回退和上传都走这里,存下的谓词与端点要原样生效),只有归纳新版本时补(add_structural_predicates)。"""
     raw = raw or {}
     errors: list[str] = []
     warnings: list[str] = []
@@ -267,6 +351,9 @@ def normalize_model(raw: dict[str, Any] | None) -> tuple[dict[str, Any], list[st
             "target_parents": _ends(item.get("target_parents"), lookup) or ["*"],
             "multivalued": multivalued is not False and str(multivalued).strip().lower() not in ("false", "0", "no"),
             "core": bool(item.get("core")),
+            # a hard endpoint constraint (governance foundation, item 4): an edge whose endpoint types it does not
+            # allow is left out of the graph, not only marked; set by a label file, only where it is true
+            **({"hard": True} if is_hard(item.get("hard")) else {}),
         })
     has_event = any(upper_of(t["name"], by_name) == "event" for t in types) if not errors else False
     if has_event:
@@ -413,9 +500,19 @@ def upper_linkml_classes() -> dict[str, Any]:
     return classes
 
 
+def is_hard(value: Any) -> bool:
+    """A predicate's hard flag as a label file writes it: true, or the text "true"."""
+    return value is True or str(value or "").strip().lower() == "true"
+
+
+def linkml_name(name: str) -> str:
+    """The schema name a LinkML document gets for a library (its kb id with other characters as _)."""
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "schema")).strip("_") or "schema"
+
+
 def to_linkml(model: dict[str, Any], *, name: str, version: str = "", title: str = "", description: str = "") -> dict[str, Any]:
     """模式字典 → LinkML 文档(dict,自包含:上层类内联,只 import linkml:types)。"""
-    schema_name = re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "schema")).strip("_") or "schema"
+    schema_name = linkml_name(name)
     doc: dict[str, Any] = {
         "id": f"urn:carrel:schema:{schema_name}",
         "name": schema_name,
@@ -487,6 +584,8 @@ def to_linkml(model: dict[str, Any], *, name: str, version: str = "", title: str
         ann = {"carrel_source_parents": json.dumps(sources, ensure_ascii=False), "carrel_target_parents": json.dumps(p.get("target_parents") or ["*"], ensure_ascii=False)}
         if p.get("core"):
             ann["carrel_core"] = "true"
+        if p.get("hard"):
+            ann["carrel_hard_ends"] = "true"
         row["annotations"] = ann
         slots[p["name"]] = row
     if slots:
@@ -631,7 +730,8 @@ def from_linkml(doc: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         predicates.append({"name": sname, "description": row.get("description") or "",
                            "source_parents": sources, "target_parents": targets,
                            "multivalued": multivalued is not False,
-                           "core": str(_ann(row, "carrel_core") or "").lower() == "true"})
+                           "core": str(_ann(row, "carrel_core") or "").lower() == "true",
+                           "hard": is_hard(_ann(row, "carrel_hard_ends"))})
     profile_raw = _ann(doc, "carrel_profile")
     if isinstance(profile_raw, str):
         try:
@@ -656,7 +756,8 @@ def model_summary(model: dict[str, Any]) -> dict[str, Any]:
         "predicates": [{"name": p["name"], "description": p.get("description") or "",
                         "source_parents": list(p.get("source_parents") or ["*"]),
                         "target_parents": list(p.get("target_parents") or ["*"]),
-                        "multivalued": bool(p.get("multivalued", True)), "core": bool(p.get("core"))}
+                        "multivalued": bool(p.get("multivalued", True)), "core": bool(p.get("core")),
+                        "hard": bool(p.get("hard"))}
                        for p in model.get("predicates") or []],
         "profile": dict(model.get("profile") or {}),
     }

@@ -132,6 +132,42 @@ def test_visible_glyph_mapped_to_space_cannot_contaminate_ocr_or_other_lines(tmp
     assert "Al ha" not in block.text
 
 
+def test_a_font_program_the_library_cannot_open_leaves_the_other_fonts_checked(tmp_path):
+    # Next to the font whose map is broken, a second embedded font whose program is cut short: the library cannot
+    # open it (PyMuPDF 1.24 and later raise FzErrorLibrary, no RuntimeError). That font is left alone like a font
+    # that is not embedded; the broken glyph of the other font is still found, and the page is still read.
+    pdf = pytest.importorskip("pymupdf")
+    doc = pdf.open(native_pdf(tmp_path, broken=True))
+    page = doc[0]
+    second = page.insert_font(fontname="cut", fontbuffer=pdf.Font("tiro").buffer)
+    page.insert_text((80, 220), "Gamma 4 V", fontname="cut")
+    descendant = int(doc.xref_get_key(second, "DescendantFonts")[1].strip("[]").split()[0])
+    descriptor = int(doc.xref_get_key(descendant, "FontDescriptor")[1].split()[0])
+    program = next(int(value.split()[0]) for key in ("FontFile2", "FontFile3", "FontFile")
+                   for kind, value in [doc.xref_get_key(descriptor, key)] if kind == "xref")
+    doc.update_stream(program, doc.xref_stream(program)[:700])
+    path = tmp_path / "two-fonts.pdf"
+    doc.save(path)
+    doc.close()
+    with pdf.open(path) as doc:
+        with pytest.raises(Exception) as raised:
+            pdf.Font(fontbuffer=doc.xref_stream(program))
+        assert not isinstance(raised.value, RuntimeError)       # what the helper caught alone before
+        assert len(pe._unreadable_native_glyphs(doc[0])) == 1
+    block = table(tmp_path, [["Item", "Value"], ["Alpha", "17 V"], ["Beta", ""], ["Gamma", ""]])
+    block.metadata.clear()
+    pe.add_pdf_region_evidence([block], path, tmp_path)
+    assert block.metadata["pdf_native_lines_omitted"] == 1 and "Gamma 4 V" in block.metadata["table_source_text"]
+
+
+def test_an_error_that_is_not_the_library_s_own_is_not_taken_for_a_damaged_font(tmp_path):
+    pdf = pytest.importorskip("pymupdf")
+    path = native_pdf(tmp_path)
+    with pdf.open(path) as doc, patch.object(pdf, "Font", side_effect=TypeError("no damaged font")):
+        with pytest.raises(TypeError):
+            pe._unreadable_native_glyphs(doc[0])
+
+
 def test_broken_font_context_is_not_sent_to_the_image_reader(tmp_path):
     path = native_pdf(tmp_path, broken=True)
     block = table(tmp_path, [["Item", "Value"]])

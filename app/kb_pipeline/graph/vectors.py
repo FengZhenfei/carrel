@@ -144,6 +144,9 @@ def spec_payload(f: dict[str, Any], *, kb_id: str, source_collection: str, graph
         "time_source": f.get("time_source") or None,
         "series_key": f.get("series_key") or None, "series_len": f.get("series_len"), "series_index": f.get("series_index"),
         "conflict_group": f.get("conflict_group") or None,
+        # a person checked it against the source (fact.confirm): the record that says so
+        "human_verified": (f.get("human_verified") or {}).get("record") or None,
+        "human_verified_unchecked": (f.get("human_verified") or {}).get("unchecked_units") or None,
         # 时间证据与显式文档治理;默认保留各时间点的原文声明
         "superseded_by": f.get("superseded_by") or None, "superseded_on": f.get("superseded_on") or None,
         "observed": f.get("observed") or None, "source_kind": f.get("source_kind") or None,
@@ -194,6 +197,7 @@ def page_payload(p: dict[str, Any], *, kb_id: str, source_collection: str, graph
         "search_text": _search_text(p.get("title"), p.get("kind"), p.get("summary"), str(p.get("text") or "")[:4000]),
         "entity_keys": list(p.get("entity_keys") or [])[:32], "concept_keys": list(p.get("concept_keys") or [])[:32],
         "doc_ids": list(p.get("doc_ids") or [])[:32], "point_ids": list(p.get("point_ids") or [])[:POINT_IDS_LIMIT],
+        "point_order": p.get("point_order"),
         "spec_ids": list(p.get("spec_ids") or [])[:64], "path": p.get("path"),
         "compiled_day": p.get("compiled_day"), "time_mode": p.get("time_mode"),
         "source_paths": list(p.get("source_paths") or []),
@@ -284,6 +288,11 @@ def relation_payload(r: dict[str, Any], *, kb_id: str, source_collection: str, g
         "evidence": int(r.get("evidence") or 0), "cooccur": int(r.get("cooccur") or 0),
         "npmi": float(r.get("npmi") or 0.0), "combined_degree": int(r.get("combined_degree") or 0),
         "type_violation": bool(r.get("type_violation")),
+        "human_verified": (r.get("human_verified") or {}).get("record") or None,      # relation.confirm
+        # evidence added after the check: the mark stands, and says how many units nobody checked
+        "human_verified_unchecked": (r.get("human_verified") or {}).get("unchecked_units") or None,
+        # a relation seed recomputes traversable from the payload (recall): the mark must be here too
+        "value_edge": True if r.get("value_edge") else None,
         "boilerplate": bool(r.get("boilerplate")),
         "reference": bool(r.get("reference")),
         "evidence_kind": str(r.get("evidence_kind") or "body"),

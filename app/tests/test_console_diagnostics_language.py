@@ -33,7 +33,8 @@ def test_every_diagnostic_current_and_saved(lang):
       'visual_output_repetitive':'3 visual responses still repeated after retry; available results retained',
       'visual_output_truncated':'1 visual responses reached the output limit; only complete facts were retained',
       'visual_output_empty':'4 images were left without a description: the model returned no content for them',
-      'outputs_omitted':'2 saved outputs were left out: unsupported type or unreadable image'}
+      'outputs_omitted':'2 saved outputs were left out: unsupported type or unreadable image',
+      'images_unreadable':'9 embedded images could not be read'}
     script=r'''
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const [root,lang,raw]=process.argv.slice(1);

@@ -85,7 +85,8 @@ def relation_currency(relations: list[dict[str, Any]], units_by_id: dict[str, Un
         stats["relations_lapsing"] += int(r["lapses"])
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in relations:
-        if r.get("derived") or not traversable_relation(r) or str(r.get("predicate") or "") not in single:
+        # a type-unverified edge is walked (R1) but does not enter the single-valued alternatives: counted as before
+        if r.get("derived") or not traversable_relation(r) or r.get("type_violation") or str(r.get("predicate") or "") not in single:
             continue
         if stateful is not None and str(r["source_key"]) not in stateful:
             stats["stateless_sources_skipped"] += 1
@@ -152,8 +153,14 @@ def _ended(row: dict[str, Any], day: str) -> bool:
     return bool(row.get("lapses")) and _before(str(row.get("valid_until") or ""), day)
 
 
+# The fields row_status reads, and all of them: a lookup that reads rows only to judge their scope asks for these
+# alone (recall._first_in_scope). Keep the two together.
+SCOPE_FIELDS = ("time_basis", "valid_from", "observed_at", "observed_first", "observed", "lapses", "valid_until",
+                "doc_status")
+
+
 def row_status(row: dict[str, Any], *, day: str, as_of: bool = False) -> str:
-    """Query-scope status, not a judgment of business validity or truth."""
+    """Query-scope status, not a judgment of business validity or truth. Reads SCOPE_FIELDS only."""
     if as_of:
         if row.get("time_basis") == "unknown":
             return "time_unknown"

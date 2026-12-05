@@ -186,6 +186,21 @@ def activate_neo4j_graph_version(settings: Settings, *, source: KBSource, graph_
         driver.close()
 
 
+def active_projection_version(settings: Settings, *, source: KBSource) -> str | None:
+    """The version the KB's graph projection names now; None when it names none (never activated, or deactivated), or
+    names a version whose nodes are gone (deleted by hand: the marker stays on the anchor), which serves nothing and
+    can never be activated again -- taken for the version to put back after a failed publish, every undo would fail on
+    it (2026-12-02 review of the joint-review fixes, item 2)."""
+    driver = neo4j_driver(settings)
+    try:
+        version = active_neo4j_graph_version(driver, source.kb_id)
+        if version and count_version_nodes(driver, source.kb_id, version) <= 0:
+            return None
+        return version
+    finally:
+        driver.close()
+
+
 def deactivate_neo4j_graph_version(settings: Settings, *, source: KBSource) -> dict[str, Any]:
     """The KB no longer has an active version (graph retired): only the active marker on the KB anchor is
     removed; the nodes of each version are left for the old-version cleanup to delete."""
@@ -510,6 +525,8 @@ def load_bundle(output_dir: Path, *, source: KBSource, graph_version: str) -> di
             "time_basis": r.get("time_basis") or None,
             "superseded_by": r.get("superseded_by") or None, "superseded_on": r.get("superseded_on") or None,
             "doc_status": r.get("doc_status") or None, "lapses": bool(r.get("lapses")),
+            "human_verified": (r.get("human_verified") or {}).get("record") or None,
+            "human_verified_unchecked": (r.get("human_verified") or {}).get("unchecked_units") or None,
         }))
         relations.append(props)
         relation_entity_edges.append({
@@ -519,6 +536,8 @@ def load_bundle(output_dir: Path, *, source: KBSource, graph_version: str) -> di
                 "combined_degree": r.get("combined_degree"), "description": r.get("description"),
                 "npmi": r.get("npmi"), "cooccur": r.get("cooccur"), "strength_sum": r.get("strength_sum"),
                 "directed": bool(r.get("directed")), "type_violation": bool(r.get("type_violation")),
+                "human_verified": (r.get("human_verified") or {}).get("record") or None,
+            "human_verified_unchecked": (r.get("human_verified") or {}).get("unchecked_units") or None,
                 **{k: v for k, v in relation_semantics(r).items() if k != "conditions"},
                 "conditions_json": json.dumps(relation_semantics(r)["conditions"], ensure_ascii=False),
                 "quality_state": relation_quality(r), "traversable": traversable_relation(r),
@@ -585,6 +604,8 @@ def load_bundle(output_dir: Path, *, source: KBSource, graph_version: str) -> di
             "time_source": json.dumps(f["time_source"], ensure_ascii=False) if f.get("time_source") else None,
             "series_key": f.get("series_key") or None, "series_len": f.get("series_len"), "series_index": f.get("series_index"),
             "conflict_group": f.get("conflict_group") or None,
+            "human_verified": (f.get("human_verified") or {}).get("record") or None,
+            "human_verified_unchecked": (f.get("human_verified") or {}).get("unchecked_units") or None,
             "superseded_by": f.get("superseded_by") or None, "superseded_on": f.get("superseded_on") or None,
             "observed": f.get("observed") or None, "source_kind": f.get("source_kind") or None,
             "fact_kind": f.get("fact_kind") or "observation", "subject_origin": f.get("subject_origin"),

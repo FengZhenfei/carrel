@@ -518,16 +518,16 @@ class EvalsetTests(unittest.TestCase):
         settings = SimpleNamespace(sources={"kb_001": SimpleNamespace(collection="c1"), "kb_002": SimpleNamespace(collection="c2")})
         asked = []
 
-        def meta(q, collection, ids, **kw):
+        def payloads(collection, ids, **kw):          # the published chunk view: only what the ledger published
             asked.append(collection)
-            return {i: {"active": collection == "c2" and i == "g2"} for i in ids}
-        with mock.patch.object(service, "runtime", return_value=storage_runtime(settings, _settings(), object())), \
-                mock.patch.object(channels, "point_meta", side_effect=meta):
+            return {i: {"point_id": i} for i in ids if collection == "c2" and i == "g2"}
+        store = SimpleNamespace(chunks=SimpleNamespace(payloads=payloads))
+        with mock.patch.object(service, "runtime", return_value=(settings, _settings(), store)):
             active = evalset._active_points(None)
             self.assertEqual(active({"q": "x", "kbs": ["kb_001", "kb_999"]}, ["g1", "g2"]), set()); self.assertEqual(asked, ["c1"])
             self.assertEqual(active({"q": "x"}, ["g1", "g2"]), {"g2"}); self.assertEqual(asked, ["c1", "c1", "c2"])   # no knowledge base named: look in all of them
-        with mock.patch.object(service, "runtime", return_value=storage_runtime(settings, _settings(), object())), \
-                mock.patch.object(channels, "point_meta", side_effect=RuntimeError("400: not a valid point id")):
+        failing = SimpleNamespace(chunks=SimpleNamespace(payloads=mock.Mock(side_effect=RuntimeError("400: not a valid point id"))))
+        with mock.patch.object(service, "runtime", return_value=(settings, _settings(), failing)):
             items = [{"q": "手写的题", "gold_point_ids": ["chunk-12"], "gold_docs": ["x/d1.pdf"]}]
             self.assertEqual(evalset.check_gold(items, evalset._active_points(None)), 0)
             self.assertEqual((items[0]["gold_point_ids"], items[0].get("gold_stale")), (["chunk-12"], None))          # gold that cannot be checked is kept as is and the evaluation still runs
@@ -793,7 +793,9 @@ class _GraphQdrant:
                                                                                         "source_id": "e1", "target_id": "e2", "graph_version": "v1"})])
         if collection_name.endswith("_page"):
             return SimpleNamespace(points=[SimpleNamespace(id="gp1", score=0.3, payload={"gr_id": "pg1", "kind": "timeline", "title": "浓度 时间线", "text": "2024 433",
-                                                                                        "point_ids": [f"s{i}" for i in range(40)] * 2})])
+                                                                                        "point_ids": [f"s{i}" for i in range(40)] * 2}),
+                                           SimpleNamespace(id="gp2", score=0.2, payload={"gr_id": "pg2", "kind": "subject", "title": "浓度", "text": "浓度 433",
+                                                                                        "point_ids": [f"t{i}" for i in range(32)], "point_order": "shown_first"})])
         raise RuntimeError("collection not found")
 
     def scroll(self, collection_name, scroll_filter, limit, with_payload, with_vectors, **kw):
@@ -830,7 +832,11 @@ class GraphRecallTests(unittest.TestCase):
         self.assertEqual({c["point_id"] for c in res["chunks"]}, {"p1", "p2", "p3"})
         self.assertEqual(res["entities"][0]["docs"], ["a.pdf", "b.pdf"])
         self.assertEqual(res["entities"][0]["point_ids"], ["p1", "p3"])                      # one source point per document, for the search service to check it is still active
-        self.assertEqual(res["pages"][0]["point_ids"], [f"s{i}" for i in range(0, 40, 5)] * 2)   # a page's 16 source points are taken at even intervals, not just the first 16
+        pages = {pg["id"]: pg for pg in res["pages"]}
+        # a page compiled before its sources led with what it shows (no point_order) keeps the even sample of 16
+        self.assertEqual(pages["pg1"]["point_ids"], [f"s{i}" for i in range(0, 40, 5)] * 2)
+        # one whose sources lead with what it shows gives its first 16 (C14)
+        self.assertEqual(pages["pg2"]["point_ids"], [f"t{i}" for i in range(16)])
         self.assertEqual(next(r for r in res["relations"] if r["id"] == "r1")["point_ids"], ["p3"])
         self.assertIn("retrieve:kb_001", q.calls)
 
@@ -2849,7 +2855,7 @@ class SkillClientTests(unittest.TestCase):
         self.assertEqual(near[0], "call bbbbbb · neighbors · knowledge base: products (kb_005) · ZK200 (product) · 30 relations in all, 3 here (by weight) · 12 facts under it")
         self.assertIn("relations by kind: part_of 20 (one kind only: --type <predicate>)", near)
         self.assertIn("other entities with this name: ZK200 (module · 2 relations · id=e9)", near)
-        self.assertEqual(near[near.index("[N1] ←part_of [needs_review] Control module (module · 4 relations)   (the end types do not fit this kind of relation; judge it by the excerpt)"):][1],
+        self.assertEqual(near[near.index("[N1] ←part_of [type_unverified] Control module (module · 4 relations)"):][1],
                          '     "The control module is part of ZK200." — products/vendor/manual.pdf · page 2')
         self.assertEqual(near[near.index("[N2] →supports Example Gateway (product · 9 relations)"):][1],
                          '     "A block diagram." (picture description; the excerpt did not locate the far end; context --ref bbbbbb:N2 when needed) — same citation as N1')

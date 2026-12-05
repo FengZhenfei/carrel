@@ -10,13 +10,13 @@ from ..chunking.sections import same_section
 from ..headings import is_note_label, is_page_footer, is_short_lead_in, starts_with_note
 from ..models import ParsedBlock
 from ..utils import count_tokens
-from .common import _parse_html_table, grid_to_markdown, rerender_continuation_rows
+from .common import SOURCE_TEXT_LABEL, _parse_html_table, grid_to_markdown, rerender_continuation_rows
 from .errors import NonRetryableParseError
 from .mineru_pdf import MinerUServiceError, mineru_pdf_blocks
 from .pdf_textlayer import lost_text_pages
 from .pdf_longpage import prepare_long_pages, restore_page_coordinates
 from ..vision.vlm import compose_prompt
-from .table_repair import review_pdf_tables, route_image_only_tables
+from .table_repair import review_pdf_tables, route_image_only_tables, supplement_table_continuations
 from .pdf_evidence import add_pdf_region_evidence, supplement_visible_forms
 from .pdf_code import recover_native_code
 from .pdf_table_layout import restore_ruled_continuation_columns
@@ -59,7 +59,9 @@ def parse_pdf_enhanced(
     try:
         parse_path, segments = prepare_long_pages(path, cache_dir)
         parse_cache = parse_path.parent if segments else cache_dir
-        blocks = mineru_pdf_blocks(mineru_url=mineru_url, path=parse_path, cache_dir=parse_cache, timeout=timeout)
+        unread: list[ParsedBlock] = []       # pictures the recogniser named without delivering their file
+        blocks = mineru_pdf_blocks(mineru_url=mineru_url, path=parse_path, cache_dir=parse_cache, timeout=timeout,
+                                   unread_pictures=unread)
         if segments:
             blocks = restore_page_coordinates(blocks, segments)
             print(f"[parser] pdf long-page tiles={len(segments)} original_pages={len({s['page'] for s in segments})}", flush=True)
@@ -72,6 +74,8 @@ def parse_pdf_enhanced(
     # recognition result. The document is not indexed without that text, and the result is not kept: a later parse
     # asks the recogniser again instead of meeting the same result in the cache.
     lost = lost_text_pages(blocks, path)
+    for block in blocks:
+        block.metadata.pop("table_part_texts", None)      # what the recogniser read in each part has served
     if lost:
         print(f"[parser] pdf text-layer cjk lost pages={lost} file={path.name}", flush=True)
         for name in ("result.json", "result.md"):
@@ -89,6 +93,8 @@ def parse_pdf_enhanced(
     # Review original per-page tables before cross-page merging changes ownership.
     review_pdf_tables(blocks, base_url=vlm_base_url, api_key=vlm_api_key, model_id=vlm_model_id,
                       cache_dir=cache_dir, vlm_options=vlm_options)
+    # After review, which may rewrite the table: what a continuation page prints and the finished table lacks.
+    supplement_table_continuations(blocks, path)
     route_image_only_tables(blocks)
     blocks = merge_mineru_text_blocks(blocks, target_tokens=merge_target_tokens)
     blocks = merge_split_tables(blocks)
@@ -110,6 +116,10 @@ def parse_pdf_enhanced(
     )
     tidy_visual_blocks(image_blocks, max_tokens=max(100, merge_target_tokens // 2))
     ensure_visual_blocks_have_text(image_blocks, doc_name=path.name)
+    if blocks:
+        # For the chunk check to count, after the last step: no step has met them (mineru_pdf.unread_picture). A
+        # result without any block stays one.
+        blocks.extend(unread)
     if segments:
         # Keep re-parsed blocks distinct from the old whole-page OCR, even when
         # source bytes did not change. No global route-profile bump: historical
@@ -128,13 +138,18 @@ def parse_pdf_enhanced(
 # either equals the first table's header or looks like a data row, are merged back into the first.
 
 def _table_lines(md: str) -> tuple[list[str], list[str], list[str]]:
-    """Table text -> (lines before, table rows, lines after). Before is TITLE / CAPTION, after is FOOTNOTE."""
+    """Table text -> (lines before, table rows, lines after). Before is TITLE / CAPTION, after is FOOTNOTE and the
+    source text kept after the table. The rows are looked for above SOURCE_TEXT_LABEL only: what follows the label
+    is text of the page whose cells were never established, and a bar it prints is no cell border. Taken as rows,
+    such a line joined the grid and the lines above it, the label too, were dropped."""
     lines = (md or "").splitlines()
-    first = next((i for i, l in enumerate(lines) if l.lstrip().startswith("|")), None)
+    source = next((i for i, l in enumerate(lines) if l.strip() == SOURCE_TEXT_LABEL), len(lines))
+    grid = lines[:source]
+    first = next((i for i, l in enumerate(grid) if l.lstrip().startswith("|")), None)
     if first is None:
         return lines, [], []
-    last = max(i for i, l in enumerate(lines) if l.lstrip().startswith("|"))
-    return lines[:first], [l.strip() for l in lines[first:last + 1] if l.strip().startswith("|")], lines[last + 1:]
+    last = max(i for i, l in enumerate(grid) if l.lstrip().startswith("|"))
+    return grid[:first], [l.strip() for l in grid[first:last + 1] if l.strip().startswith("|")], lines[last + 1:]
 
 
 def _cells(row: str) -> list[str]:
@@ -152,8 +167,12 @@ def _looks_like_data(cells: list[str]) -> bool:
 
 def merge_split_tables(blocks: list[ParsedBlock]) -> list[ParsedBlock]:
     out: list[ParsedBlock] = []
+    standing: set[int] = set()     # continuation parts without rows, kept for their text alone (see below)
     for block in blocks:
-        prev = out[-1] if out else None
+        # Such a part is no table to fold the next one into: the next is compared with the table before it, as when
+        # the part was dropped. Compared with the part, the rows the recogniser read under the header on the same
+        # page were held apart by the same-page rule, and their first row was taken for their header.
+        prev = next((b for b in reversed(out) if id(b) not in standing), None)
         if (prev is None or block.block_type != "table" or prev.block_type != "table"
                 or not prev.table_markdown or not block.table_markdown
                 or block.caption or block.title):
@@ -216,16 +235,28 @@ def merge_split_tables(blocks: list[ParsedBlock]) -> list[ParsedBlock]:
         else:
             out.append(block)
             continue
-        if not body_b:
-            continue
         # A continuation has no title or caption of its own (checked above), so whatever stands before its grid is
         # a note: the table review writes the notes of a table there. They used to be dropped by the merge.
         extra_post = [l for l in pre_b + post_b if l.strip() and l not in pre_a + post_a]  # a page footer taken as a table note is identical in both parts; do not repeat it
+        if not body_b:
+            # No row beyond the repeated header. With nothing else either it is dropped. With text the table before
+            # lacks (source text after SOURCE_TEXT_LABEL, a note, a footnote) it stays a block of its own, at its
+            # place, with its review and its sources: dropped with its header, that text and its page were lost.
+            # The label alone is no such text, nor a line the table before has but for spaces around it.
+            before = {l.strip() for l in pre_a + post_a}
+            if any(l.strip() not in before and l.strip() != SOURCE_TEXT_LABEL for l in extra_post):
+                out.append(block)
+                standing.add(id(block))
+            continue
         merged = "\n".join(pre_a + rows_a + body_b + post_a + extra_post)
         prev.table_markdown = merged
         prev.text = merged
         prev.metadata.setdefault("merged_tables", []).append(block.block_id)
         prev.metadata["table_end_bbox"] = block.bbox
+        if block.metadata.get("table_continuation_text"):
+            # the lines its later pages print and it lacks came along with its text (extra_post): so does their record
+            prev.metadata["table_continuation_text"] = (list(prev.metadata.get("table_continuation_text") or [])
+                                                        + list(block.metadata["table_continuation_text"]))
         from ..chunking.packing import source_regions
         regions = source_regions(prev) + [r for r in source_regions(block) if r not in source_regions(prev)]
         prev.metadata["table_source_regions"] = regions

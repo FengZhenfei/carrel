@@ -60,6 +60,11 @@ FAILURE_SCOPE_VLM = "vlm"
 FAILURE_SCOPE_KB_CONFIG = "kb_config"
 
 
+class ServiceUnreachable(ConnectionError):
+    """A service could not be reached. The message names only the kind of failure, never the service's or the
+    client's own text; being a ConnectionError, service_unreachable() still recognises it."""
+
+
 def service_unreachable(exc: BaseException | None) -> bool:
     """Whether this failure means "the service cannot be reached": it is not up yet, or it is restarting. Walks
     the exception chain looking for connection-level errors (connection refused, connection reset by the peer,

@@ -80,6 +80,30 @@ class UnitBuildingTests(unittest.TestCase):
         self.assertEqual(units[1].block_ids, ["t1"])
         self.assertEqual(units[1].block_types, ["table"])
 
+    def test_a_full_unit_is_cut_before_the_first_chunk_of_a_long_table(self) -> None:
+        """C17(d): three chunks per unit, three chunks of prose, then a table of seven chunks (more than twice the
+        limit, so it is cut by size): the table's first chunk went into the full unit, 4 + 3 + 3."""
+        prose = [_chunk(i, f"正文第{i}段。", block=f"b{i}", tokens=100) for i in range(3)]
+        table = [_chunk(3 + j, f"| r{j} | {j} |", block="t7", block_type="table", tokens=100) for j in range(7)]
+        units = build_units(prose + table, kb_id="kb_003", unit_chunks=3)
+        self.assertEqual([len(u.chunk_uids) for u in units], [3, 3, 3, 1])
+        self.assertEqual(units[0].block_types, ["text"])
+        # not full: the long table still starts in the current unit, as before
+        units = build_units(prose[:2] + table, kb_id="kb_003", unit_chunks=3)
+        self.assertEqual([len(u.chunk_uids) for u in units], [3, 3, 3])
+        # a table that fits twice the limit still gets a unit of its own, whole
+        moderate = [_chunk(3 + j, f"| r{j} | {j} |", block="t5", block_type="table", tokens=100) for j in range(5)]
+        units = build_units(prose + moderate, kb_id="kb_003", unit_chunks=3)
+        self.assertEqual([len(u.chunk_uids) for u in units], [3, 5])
+        # one chunk per unit: unchanged
+        self.assertEqual([len(u.chunk_uids) for u in build_units(prose + table, kb_id="kb_003", unit_chunks=1)], [1] * 10)
+        # a change of time scope still cuts first: the table opens a dated section
+        dated = [_chunk(3, "2024年度。", block="h", section=("2024年度",), tokens=10)] + \
+                [_chunk(4 + j, f"| r{j} | {j} |", block="t7", block_type="table", section=("2024年度",), tokens=100) for j in range(7)]
+        units = build_units(prose + dated, kb_id="kb_003", unit_chunks=3)
+        self.assertTrue(all(len(u.chunk_uids) <= 3 for u in units))
+        self.assertEqual(units[0].chunk_uids, [c.chunk_uid for c in prose])
+
     def test_consecutive_chunks_of_one_block_are_joined_without_duplicate_text(self) -> None:
         chunks = [
             _chunk(0, "The device has 8 pins. Pin 1 is VDD.", tokens=100),
@@ -283,14 +307,105 @@ class RecordFormatTests(unittest.TestCase):
                          ("2021-03", "", 8.0))
         self.assertEqual((by[("样例A", "客户")]["valid_from"], by[("样例A", "客户")]["strength"]), ("", 3.0))
         self.assertEqual((by[("Acme", "样例A")]["description"], by[("Acme", "样例A")]["strength"]), ("old style", 2.0))
-        flipped = by[("评审 2026-03-14", "周会 2026-03-21")]                 # follows 归一成反向的 precedes
-        self.assertEqual(flipped["predicate"], "precedes")
+        # C9: follows is inverted into precedes only when the endpoints are typed as events; these two have no entity
+        # record, so the relation stays as written (a year in a name is no evidence: versioned documents carry one)
+        kept = by[("周会 2026-03-21", "评审 2026-03-14")]
+        self.assertEqual((kept["predicate"], kept["predicate_raw"]), ("related_to", "follows"))
         self.assertEqual(stats["malformed"], 0)
         self.assertEqual(parse_period("2021..2023-06"), ("2021", "2023-06"))
         self.assertEqual(parse_period("..2025"), ("", "2025"))
         self.assertEqual(parse_period("2024年3月"), ("2024-03", ""))
         self.assertEqual(parse_period("2025..2021"), ("2021", "2025"))
         self.assertIsNone(parse_period("not a period"))
+
+    def test_inverse_predicates_are_inverted_only_with_event_evidence(self) -> None:
+        """C9: follows / caused_by ... were inverted on the name alone; "the lab follows the standard" became "the
+        standard precedes the lab". Now only when the inverted relation fits the inverse predicate's endpoints."""
+        from kb_pipeline.graph.extract import parse_records
+
+        schema = ExtractionSchema(
+            entity_types=("organization", "standard", "meeting", "procedure"),
+            parent_types={"organization": "agent", "standard": "document", "meeting": "event", "procedure": "process"},
+            predicates=({"name": "precedes", "source_parents": ["event"], "target_parents": ["event"]},
+                        {"name": "causes", "source_parents": ["event", "process"], "target_parents": ["event"]}))
+
+        def rel(raw: str) -> dict:
+            _, rels, stats = parse_records(raw, schema)
+            return {**rels[0], "_kept": stats.get("inversions_kept", 0)}
+
+        lab = ('("entity"<|>中心实验室<|>organization<|>实验室)##("entity"<|>检测标准<|>standard<|>标准)##'
+               '("relationship"<|>中心实验室<|>检测标准<|>follows<|>实验室遵循标准<|>7<|>)')
+        kept = rel(lab)
+        self.assertEqual((kept["source"], kept["target"], kept["predicate_raw"]), ("中心实验室", "检测标准", "follows"))
+        self.assertNotEqual(kept["predicate"], "precedes")
+        self.assertEqual((kept["description"], kept["_kept"]), ("实验室遵循标准", 1))
+        # the entity records may come after the relation: still judged by them
+        late = ('("relationship"<|>中心实验室<|>检测标准<|>follows<|>实验室遵循标准<|>7<|>)##'
+                '("entity"<|>中心实验室<|>organization<|>实验室)##("entity"<|>检测标准<|>standard<|>标准)')
+        self.assertEqual(rel(late)["source"], "中心实验室")
+        # two meetings, typed as events: inverted as before
+        meetings = ('("entity"<|>周会<|>meeting<|>例会)##("entity"<|>评审<|>meeting<|>评审会)##'
+                    '("relationship"<|>周会<|>评审<|>follows<|>周会在评审之后<|>5<|>)')
+        flipped = rel(meetings)
+        self.assertEqual((flipped["source"], flipped["target"], flipped["predicate"], flipped["_kept"]), ("评审", "周会", "precedes", 0))
+        # untyped and undated: nothing shows they are events, the relation stays as written
+        unclear = rel('("relationship"<|>第二阶段<|>第一阶段<|>follows<|>先后<|>5<|>)')
+        self.assertEqual((unclear["source"], unclear["target"], unclear["predicate_raw"], unclear["_kept"]), ("第二阶段", "第一阶段", "follows", 1))
+        # untyped, even with a year in the name: versioned documents carry years too, so nothing shows an order
+        dated = rel('("relationship"<|>周会 2026-03-21<|>评审 2026-03-14<|>follows<|>周会在评审之后<|>5<|>)')
+        self.assertEqual((dated["source"], dated["predicate_raw"], dated["_kept"]), ("周会 2026-03-21", "follows", 1))
+        versioned = rel('("relationship"<|>作业规程 2023版<|>检测标准 2019版<|>follows<|>规程遵循标准<|>6<|>)')
+        self.assertEqual((versioned["source"], versioned["target"], versioned["_kept"]), ("作业规程 2023版", "检测标准 2019版", 1))
+        # caused_by: inverted when the cause is an event or process, kept when it is an organisation
+        cause = ('("entity"<|>停机<|>meeting<|>停机事件)##("entity"<|>巡检流程<|>procedure<|>流程)##("entity"<|>供应商<|>organization<|>供应商)##'
+                 '("relationship"<|>停机<|>巡检流程<|>caused_by<|>停机源于流程<|>6<|>)')
+        self.assertEqual((rel(cause)["source"], rel(cause)["predicate"]), ("巡检流程", "causes"))
+        org = cause.replace("<|>巡检流程<|>caused_by", "<|>供应商<|>caused_by")
+        self.assertEqual((rel(org)["source"], rel(org)["target"], rel(org)["_kept"]), ("停机", "供应商", 1))
+        # a schema that lists precedes without endpoints, or open to any type: the core event predicate's apply
+        for ends in ({}, {"source_parents": ["*"], "target_parents": ["*"]}):
+            open_schema = ExtractionSchema(entity_types=("organization", "standard", "meeting"),
+                                           parent_types={"organization": "agent", "standard": "document", "meeting": "event"},
+                                           predicates=({"name": "precedes", **ends},))
+            _, rels, _ = parse_records(lab, open_schema)
+            self.assertEqual((rels[0]["source"], rels[0]["target"]), ("中心实验室", "检测标准"), ends)
+            _, rels, _ = parse_records(meetings, open_schema)
+            self.assertEqual((rels[0]["source"], rels[0]["predicate"]), ("评审", "precedes"), ends)
+        # the same through normalize_model, which writes the open declaration for a schema without event types
+        from kb_pipeline.ontology import normalize_model
+
+        model, _ = normalize_model({"language": "Chinese", "types": [{"name": "organization", "is_a": "agent"},
+                                                                     {"name": "standard", "is_a": "document"}],
+                                    "predicates": [{"name": "precedes", "source_parents": ["*"], "target_parents": ["*"]}]})
+        _, rels, _ = parse_records(lab, ExtractionSchema.from_model(model))
+        self.assertEqual((rels[0]["source"], rels[0]["target"]), ("中心实验室", "检测标准"))
+
+    def test_inverse_predicates_are_decided_with_every_entity_the_unit_typed(self) -> None:
+        """C9: a gleaning reply often relates entities typed in the first reply; judged on its own reply the relation
+        had no typed endpoints and lost its inversion."""
+        schema = ExtractionSchema(entity_types=("meeting", "organization"), parent_types={"meeting": "event", "organization": "agent"},
+                                  predicates=({"name": "precedes", "source_parents": ["event"], "target_parents": ["event"]},))
+        first = ('("entity"<|>Design Review<|>meeting<|>the review meeting)##'
+                 '("entity"<|>Launch Meeting<|>meeting<|>the launch meeting)<|COMPLETE|>')
+        gleaned = '("relationship"<|>Launch Meeting<|>Design Review<|>follows<|>the launch came after the review<|>6<|>)<|COMPLETE|>'
+        unit = Unit(unit_id="u", doc_id="d", rel_path="a.pdf", section_path=["S"], block_ids=[], chunk_uids=[], point_ids=[],
+                    n_tokens=500, text="The Design Review was held first; the Launch Meeting followed it.")
+        result = GraphExtractor(_client([first, gleaned]), schema, max_gleanings=1).extract(unit)
+        (rel,) = result.relations
+        self.assertEqual((rel["source"], rel["target"], rel["predicate"]), ("Design Review", "Launch Meeting", "precedes"))
+        self.assertNotIn("_inverse", rel)
+        self.assertEqual(result.stats.get("inversions_kept", 0), 0)
+        # a later reply typing an endpoint differently does not decide it: the first type is the one the unit keeps
+        retyped = ('("entity"<|>Design Review<|>organization<|>the review board)##' + gleaned)
+        result = GraphExtractor(_client([first, retyped]), schema, max_gleanings=1).extract(unit)
+        kept = {e["name"]: e["type"] for e in result.entities}
+        self.assertEqual(kept["Design Review"], "meeting")
+        self.assertEqual(result.relations[0]["predicate"], "precedes")
+        # a single reply parsed on its own (corpus examples) is still decided within that reply
+        from kb_pipeline.graph.extract import parse_records
+
+        _, rels, _ = parse_records(first.replace("<|COMPLETE|>", "##") + gleaned, schema)
+        self.assertEqual((rels[0]["source"], rels[0]["predicate"]), ("Design Review", "precedes"))
 
     def test_prompt_carries_the_document_date(self) -> None:
         from kb_pipeline.graph.extract import render_extract_prompt
@@ -732,9 +847,13 @@ class NoiseReductionTests(unittest.TestCase):
     def test_value_and_reference_names(self) -> None:
         from kb_pipeline.graph.merge import is_reference_name, is_value_name
 
-        for name in ("1.3V", "667 MHz", "2.7 V至3.6 V", "1024 K × 8", "65nm", "-40°C to 85°C", "4021", "3.333 ns", "0.160"):
+        for name in ("1.3V", "667 MHz", "2.7 V至3.6 V", "65nm", "-40°C to 85°C", "4021", "3.333 ns", "0.160", "3 mmol/L", "10 万元",
+                     "500 mg", "512 KB", "5 nm", "3 个月", "约 150 名"):
             self.assertTrue(is_value_name(name), name)
-        for name in ("ZX8D4021KV13", "256-pin EXBOX", "8 Mbit", "Commercial", "tAS", "PE#", "ExampleCell", "边界扫描寄存器"):
+        for name in ("ZX8D4021KV13", "256-pin EXBOX", "8 Mbit", "Commercial", "tAS", "PE#", "ExampleCell", "边界扫描寄存器",
+                     # F5: the words come first in a name; a single letter is a unit only as the unit table writes it
+                     "GPT 4", "ISO 9001", "MCP 1.0", "Qwen 2.5", "Rev 2", "华为 5", "10 飞书", "5G", "4K", "1024 K × 8",
+                     "item_132612938", "day_2", "3_items"):                        # an underscore joins an identifier
             self.assertFalse(is_value_name(name), name)
         for name in ("Figure 5", "Table 20", "图 5", "表 3.2", "000-12345", "Rev *J", "*J", "Note 15", "附录 A"):
             self.assertTrue(is_reference_name(name), name)
@@ -1011,7 +1130,8 @@ class NoiseReductionTests(unittest.TestCase):
 
     def test_lexical_relations_of_a_hub_follow_the_question(self) -> None:
         """合成的中心实体有许多关系时,仅按存储顺序取边可能错过与问题相关的能力关系。
-        有问题向量时在端点匹配的边里按语义相似度取;只走词法时按存储顺序取,分数口径不变。"""
+        有问题向量时在端点匹配的边里按语义相似度取,分数是它自己的相似度加名字匹配的加分(2026-11-29 起;
+        原来是固定的 0.8,不管相关与否都排在多数稠密结果前面);只走词法时按存储顺序取,分数仍是固定值。"""
         from kb_pipeline.graph.recall import LEXICAL_SEED_SCORE, lexical_seeds
 
         rels = [SimpleNamespace(id=f"p{i}", payload={"gr_id": f"r{i}", "source": "DSE", "target": t, "type": "related_to"})
@@ -1030,9 +1150,10 @@ class NoiseReductionTests(unittest.TestCase):
 
         fake = FakeQ()
         _, got = lexical_seeds(fake, "ent", "rel", "DSE 需要具备哪些能力？", per_token=1, vector=[0.1, 0.2])
-        self.assertEqual([(r["gr_id"], r["_score"]) for r in got], [("r2", LEXICAL_SEED_SCORE["relation"])])
+        from kb_pipeline.graph.recall import LEXICAL_MATCH_BONUS
+        self.assertEqual([(r["gr_id"], round(r["_score"], 6)) for r in got], [("r2", round(0.93 + LEXICAL_MATCH_BONUS, 6))])
         self.assertEqual(sorted(c.key for c in fake.filter.should), ["source", "target"])     # 仍只在端点对得上的边里挑
-        self.assertEqual(used, ["scroll:ent", "query:rel"])
+        self.assertEqual(used, ["query:ent", "query:rel"])                                    # 实体也按相关度取
         used.clear()
         _, got = lexical_seeds(fake, "ent", "rel", "DSE 需要具备哪些能力？", per_token=1)
         self.assertEqual([r["gr_id"] for r in got], ["r0", "r1"])
@@ -1209,12 +1330,21 @@ class OntologyTests(unittest.TestCase):
         self.assertEqual((bundle["expected_counts"]["has_spec_edges"], bundle["expected_counts"]["states_edges"], bundle["expected_counts"]["of_property_edges"]), (2, 1, 0))
         self.assertEqual(bundle["specs"][0]["conditions"], '{"mode": "x"}')
 
+        dense = SimpleNamespace(id="s1", score=0.7, payload={"gr_id": "f1", "subject": "ZX8D4021KV13", "symbol": "tCK", "property": "cycle", "point_ids": ["p9"]})
+        # the symbol match is a little less similar to the question than the dense hit (0.65 against 0.7) and still
+        # ranks first: subject and symbol both named in the question
+        lexical = SimpleNamespace(id="s2", score=0.65, payload={"gr_id": "f2", "subject": "ZX8D4021KV13", "symbol": "tAS", "property": "setup", "point_ids": ["p1"]})
+
         class FakeQ:
             def query_points(self, collection_name, query, limit, with_payload, query_filter=None):
-                return SimpleNamespace(points=[SimpleNamespace(id="s1", score=0.7, payload={"gr_id": "f1", "subject": "ZX8D4021KV13", "symbol": "tCK", "property": "cycle", "point_ids": ["p9"]})])
+                wanted = {v for c in (query_filter.should or []) for v in c.match.any} if query_filter is not None else set()
+                if not wanted:
+                    return SimpleNamespace(points=[dense])                 # the dense query
+                hit = [p for p in (dense, lexical) if wanted & {p.payload.get(c.key) for c in query_filter.should}]
+                return SimpleNamespace(points=hit)
 
             def scroll(self, collection_name, scroll_filter, limit, with_payload, with_vectors):
-                return [SimpleNamespace(id="s2", payload={"gr_id": "f2", "subject": "ZX8D4021KV13", "symbol": "tAS", "property": "setup", "point_ids": ["p1"]})], None
+                return [lexical], None
 
         seeds = spec_seeds(FakeQ(), "graph_003_spec", [0.1], "ZX8D4021KV13 的 tAS 最小值")
         by = {s["gr_id"]: s for s in seeds}
@@ -1276,6 +1406,9 @@ class DeterministicBuilderTests(unittest.TestCase):
             for u in units:
                 by_rel.setdefault(u.rel_path, []).append(u)
             self.assertFalse(det.wants(by_rel["wiki/design.md"][0]))          # ordinary md still goes to the model
+            # structured md: the model reads the body, the rules add their records (F19)
+            skill_unit = by_rel["wiki/SKILL.md"][0]
+            self.assertEqual((det.wants(skill_unit), det.adds(skill_unit), det.uses_rules(skill_unit)), (False, True, True))
             # Code: the units of cli.py
             ents, rels = [], []
             for u in by_rel["wiki/cli.py"]:
@@ -1819,7 +1952,8 @@ class PromptAndUnitClassificationTests(unittest.TestCase):
         merged = merge_extractions(units, ex, entity_types=("person",))
         e = merged["entities"][0]
         self.assertEqual(e["descriptions"], ["34 岁", "35 岁"])
-        self.assertEqual(e["description_sources"], [{"source": "2021巡检报告.pdf", "when": "2021-03-14"}, {"source": "2022巡检报告.pdf", "when": "2022-06-05"}])
+        self.assertEqual(e["description_sources"], [{"source": "2021巡检报告.pdf", "rel_path": "2021巡检报告.pdf", "when": "2021-03-14"},
+                                                    {"source": "2022巡检报告.pdf", "rel_path": "2022巡检报告.pdf", "when": "2022-06-05"}])
         self.assertEqual(combine_unit_kind("conclusion", "body"), "conclusion")
         self.assertEqual(combine_unit_kind("body", "conclusion"), "conclusion")
         self.assertEqual(combine_unit_kind("conclusion", "boilerplate"), "boilerplate")
@@ -1835,13 +1969,16 @@ class PromptAndUnitClassificationTests(unittest.TestCase):
                    ' {"name": "examined_by", "description": "e", "source_parents": ["agent"], "target_parents": ["agent"], "single_valued": true}]}',
                    '{"types": {"person": {"definition": "the record owner a report is about", "scope": "global"},'
                    ' "indicator": {"definition": "a measured sample metric", "scope": "document"}, "ghost": {"definition": "x"}}}',
+                   # B1: the type the reply left out is asked once more, on its own
+                   '{"types": {"examination": {"definition": "a dated check of the record owner", "scope": "document"}}}',
                    '{"subject_types": ["person", "nope"], "axis": "date", "conclusion_headings": ["异常结果汇总", "综合建议"], "extension_predicates": ["has_indicator", "bogus"]}']
         client = _client(list(answers))
         out = graph_schema.suggest(client, ["sample text"], examples=False)
         model = out["model"]
         types = {t["name"]: t for t in model["types"]}
         self.assertEqual({k: v["description"] for k, v in types.items()},
-                         {"person": "the record owner a report is about", "indicator": "a measured sample metric", "examination": ""})
+                         {"person": "the record owner a report is about", "indicator": "a measured sample metric",
+                          "examination": "a dated check of the record owner"})
         self.assertEqual({k: (v["is_a"], v["scope"]) for k, v in types.items()},
                          {"person": ("agent", "global"), "indicator": ("property", "document"), "examination": ("event", "document")})
         self.assertEqual(model["profile"], {"subject_types": ["person"], "axis": "date", "conclusion_headings": ["异常结果汇总", "综合建议"],
@@ -1851,7 +1988,7 @@ class PromptAndUnitClassificationTests(unittest.TestCase):
         self.assertTrue({"precedes", "concurrent_with", "causes", "results_in"} <= set(preds))     # 有事件类型就带上事件核心关系
         self.assertTrue(all(preds[n]["core"] for n in ("precedes", "causes")))
         self.assertEqual(out["examples"], "")
-        self.assertEqual(client.stats["calls"], 8)
+        self.assertEqual(client.stats["calls"], 9)
         schema = ExtractionSchema(entity_types=("person", "indicator"), predicates=({"name": "has_indicator", "source_parents": ["agent"], "target_parents": ["property"]},),
                                   language="Chinese", parent_types={"person": "agent", "indicator": "property"})
         good = ('("unit"<|>body<|>s)##("entity"<|>样例C<|>person<|>样例负责人)##("entity"<|>负载指数<|>indicator<|>指标)##'
@@ -1869,6 +2006,46 @@ class PromptAndUnitClassificationTests(unittest.TestCase):
         self.assertNotIn("(parent:", text)                                          # the menu in examples lists names only, definitions are not repeated
         self.assertIn("Predicates: has_indicator", text)
         self.assertEqual(generate_examples(_client([]), ["x"], schema)[0], "")   # no sample long enough: empty
+
+    def test_examples_over_the_limit_are_cut_at_an_example_boundary(self) -> None:
+        """C10: corpus examples over GRAPH_EXAMPLES_MAX_CHARS were cut at that character, halving the last example
+        (usually in its output). They are now cut where an example ends; the examples come from generate_examples
+        itself, so the boundary is the one it writes."""
+        from kb_pipeline.graph.schema import generate_examples
+        from kb_pipeline.limits import GRAPH_EXAMPLES_MAX_CHARS, normalize_examples
+
+        schema = ExtractionSchema(entity_types=("person", "indicator"), parent_types={"person": "agent", "indicator": "property"},
+                                  predicates=({"name": "has_indicator", "source_parents": ["agent"], "target_parents": ["property"]},))
+
+        def reply(n: int) -> str:
+            long = "说明" * n
+            return (f'("unit"<|>body<|>s)##("entity"<|>样例C<|>person<|>负责人{long})##("entity"<|>负载指数<|>indicator<|>指标{long})##'
+                    f'("relationship"<|>样例C<|>负载指数<|>has_indicator<|>报告给出负载指数{long}<|>8)<|COMPLETE|>')
+
+        # the first sample ends with a newline and has blank lines and a hash row of its own: none of that is a boundary
+        # (samples are tried longest first, so this one is Example 1; it fits whole and ends with a newline, which puts a
+        # blank line before the hash row that leads to its output)
+        multi = "第一段 " * 200 + "\n\n######\n小节\n\n" + "第二段 " * 200 + "\n"
+        text, stats = generate_examples(_client([reply(1500), reply(1500)]), [multi, "另一份 " * 200], schema)
+        self.assertEqual(stats["kept"], 2)
+        self.assertGreater(len(text), GRAPH_EXAMPLES_MAX_CHARS)
+        cut = normalize_examples(text)
+        self.assertLessEqual(len(cut), GRAPH_EXAMPLES_MAX_CHARS)
+        self.assertTrue(cut.startswith("Example 1:") and "Example 2:" not in cut)
+        self.assertTrue(cut.endswith(prompts.COMPLETION_DELIMITER))          # the kept example is whole, output included
+        self.assertIn("\n\n######\n小节", cut)
+        self.assertIn("第二段 \n\n######################\nOutput:", cut)
+        self.assertEqual(cut, text[:len(cut)])
+        self.assertEqual(normalize_examples(cut), cut)                         # applied again (version, then source): stable
+        # both fit: untouched
+        small, _ = generate_examples(_client([reply(10), reply(10)]), [multi, "另一份 " * 200], schema)
+        self.assertEqual(normalize_examples(small), small.strip())
+        self.assertIn("Example 2:", small)
+        # a first example that alone is too long, or free text: no example boundary to cut at, the plain cut stays
+        alone, _ = generate_examples(_client([reply(9000)]), [multi], schema, max_examples=1)
+        self.assertEqual(normalize_examples(alone), alone.strip()[:GRAPH_EXAMPLES_MAX_CHARS])
+        free = "x" * (GRAPH_EXAMPLES_MAX_CHARS + 50)
+        self.assertEqual(normalize_examples(free), free[:GRAPH_EXAMPLES_MAX_CHARS])
 
     def test_schema_fields_flow_through_config_source_and_version_apply(self) -> None:
         from kb_pipeline import discovery
@@ -1897,7 +2074,7 @@ class PromptAndUnitClassificationTests(unittest.TestCase):
         self.assertEqual((schema.type_definitions, schema.examples, schema.subject_types), ({"pin": "a terminal"}, "Example 1: x", ("pin",)))
         current = {"graph_schema_versions": [_schema_entry("v9", [("pin", "part")], language="Chinese", definitions={"pin": "t"},
                                                            examples="E", profile={"axis": "date"}),
-                                             _schema_entry("v8", ["pin"])]}
+                                             _schema_entry("v8", ["pin"], definitions={}, profile={})]}
         updates = {"graph_schema_active": "v9"}
         _apply_schema_version(current, updates)
         self.assertEqual((updates["graph_type_definitions"], updates["graph_examples"], updates["graph_profile"]),
@@ -2101,7 +2278,7 @@ class ResolutionEvidenceTests(unittest.TestCase):
                                                               {"title": "浓度超限状态", "type": "finding", "descriptions": ["故障判定"]}])
         self.assertIn("a finding and a diagnosis", prompt)
         self.assertIn("a function and its module, a clause and its contract", prompt)      # the examples span domains, not only medicine
-        self.assertIn("are never `same`", prompt)                                          # this sentence is the task definition; 88d3e91 removed it once, the paper KB got looser, restored
+        self.assertIn("are never `same`", prompt)
         self.assertIn("`<number>: same|broader|narrower|different`", prompt)
         ents = [{"key": "a", "title": "浓度增高", "type": "finding", "descriptions": ["检测所见"], "unit_ids": ["t1"], "frequency": 2, "aliases": []},
                 {"key": "b", "title": "浓度超限状态", "type": "finding", "descriptions": ["故障判定"], "unit_ids": ["t2"], "frequency": 1, "aliases": []},
@@ -2640,7 +2817,8 @@ documents:
             self.assertTrue(load_corrections(bad)["errors"])
 
     def test_entity_relation_and_fact_corrections_apply(self) -> None:
-        from kb_pipeline.graph.corrections import apply_entity_corrections, apply_fact_corrections, apply_relation_corrections
+        from kb_pipeline.graph.corrections import (apply_entity_corrections, apply_entity_rules, apply_fact_corrections,
+                                                   apply_relation_corrections)
 
         corr = self._corr()
         ents = [{"key": k, "title": t, "type": ty, "frequency": f, "unit_ids": [], "aliases": [], "descriptions": []}
@@ -2651,6 +2829,10 @@ documents:
                 {"source_key": "噪声实体", "target_key": "acme", "predicate": "related_to", "directed": False, "descriptions": [], "strength_sum": 1, "evidence": 1, "unit_ids": []}]
         out, rels2, stats, forbidden = apply_entity_corrections(ents, rels, corr, known_types=("org", "person"),
                                                                 upper_of=lambda t: "agent", path_of=lambda t: [t, "agent"])
+        # reject / types / aliases act on the merged entities, after resolution (C8(b))
+        out, rels2, after = apply_entity_rules(out, rels2, corr, known_types=("org", "person"),
+                                               upper_of=lambda t: "agent", path_of=lambda t: [t, "agent"])
+        stats = {**stats, **{k: after[k] for k in ("rejected_entities", "retyped", "aliases_added", "unknown_types")}}
         by_title = {e["title"]: e for e in out}
         self.assertNotIn("噪声实体", by_title)
         self.assertEqual(stats["rejected_entities"], 1)

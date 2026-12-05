@@ -31,7 +31,7 @@ from ..parsers.pptx_enhanced import parse_pptx_enhanced
 from ..parsers.router import TEXT_FILENAMES, TEXT_SUFFIXES, parse_native
 from ..parsers.source_guard import MissingSourceContent, require_source_content
 from ..parsers.formats import extensionless_script
-from ..parsers.visual_blocks import vlm_failure_summary, went_through_vlm
+from ..parsers.visual_blocks import vlm_failure_reasons, vlm_failure_summary, went_through_vlm
 from ..utils import count_tokens, detect_lang, dir_ancestors_from_rel_path, infer_doc_type, sha256_file
 from ..vector.layout import TEXT_VECTOR, VISUAL_VECTOR
 from ..vision.images import IMAGE_SUFFIXES
@@ -273,9 +273,11 @@ def _parse_and_index(con: sqlite3.Connection, settings: Settings, job: sqlite3.R
             flush=True,
         )
         if ratio >= settings.vlm_failure_retry_ratio:
+            reasons = vlm_failure_reasons(blocks)
             raise RuntimeError(
-                f"VLM description failed for {vlm_stats['vlm_failed']}/{vlm_stats['visual_blocks']} images; "
-                "this parse was not stored so that no document is left without image descriptions"
+                f"VLM description failed for {vlm_stats['vlm_failed']}/{vlm_stats['visual_blocks']} images"
+                + (f" ({reasons})" if reasons else "")
+                + "; this parse was not stored so that no document is left without image descriptions"
             )
 
     stage("Chunking", force=True)
