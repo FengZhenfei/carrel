@@ -17,7 +17,7 @@ manages knowledge bases, models, and processing tasks. A bundled
 [search skill](skills/carrel-search/SKILL.md) connects agents such as Claude
 Code and Codex to the retrieval service.
 
-**[0.4.1 general retrieval benchmarks and codebase capabilities](docs/evaluations/retrieval-0.4.1.md)** · [Full 0.4.0 capability evaluation](docs/evaluations/capability-evaluations-0.4.0.md)
+**[0.5.0 retrieval and code question answering](docs/evaluations/retrieval-0.5.0.md)** · [0.4.1 retrieval evaluation](docs/evaluations/retrieval-0.4.1.md) · [Full 0.4.0 capability evaluation](docs/evaluations/capability-evaluations-0.4.0.md)
 
 [Features](#features) · [Evaluation](#capability-evaluation) · [Design](#design) · [Quick start](#quick-start) · [Agent integration](#agent-integration) · [Documentation](#documentation)
 
@@ -43,7 +43,7 @@ Carrel 0.5.0 lets you build a candidate graph, test queries against it, and publ
 
 ## Capability evaluation
 
-Across 275 text queries, 0.4.1 reached **93.45%** evidence Hit@5 and **0.8141** MRR@10. In a separate study of 24 code questions, Haiku answered **13** completely from the first response and **23** with Skill follow-up. [0.4.1 evaluation](docs/evaluations/retrieval-0.4.1.md)
+On the original 99-question suite, 0.5.0 found the annotated passage in the first five results for **75/77** comparable questions. On the 275 text queries, it achieved **92.73%** evidence Hit@5 and **92.82%** full-response evidence coverage. Haiku answered **13/24** code questions completely from the first response and **20/24** with Skill follow-up. [0.5.0 evaluation and historical comparison](docs/evaluations/retrieval-0.5.0.md)
 
 The full 0.4.0 evaluation also covers graph rebuild stability, time-scoped evidence, conflicts and ontology governance. [Full 0.4.0 technical report](docs/evaluations/capability-evaluations-0.4.0.md)
 
@@ -171,6 +171,7 @@ for authentication, response status, and citations.
 | [Configuration](docs/configuration.md) | Model endpoints, folders, per-base settings, and access control |
 | [Architecture](docs/architecture.md) | Parsing, graph construction, retrieval, and code layout |
 | [Retrieval and API](docs/retrieval.md) | Agent setup, endpoints, evidence status, and evaluation |
+| [Retrieval and code question answering (0.5.0)](docs/evaluations/retrieval-0.5.0.md) | Three historical suites, corrected evidence scores and a review of missed answers |
 | [Retrieval and codebase evaluation (0.4.1)](docs/evaluations/retrieval-0.4.1.md) | Document retrieval, page-image location, Skill follow-up and cross-file code analysis |
 | [Capability evaluation (0.4.0)](docs/evaluations/capability-evaluations-0.4.0.md) | Full technical report: retrieval, answers, temporal evidence, conflicts, ontology, rebuild stability, latency, and token usage |
 | [Operations and development](docs/operations.md) | Console, CLI, scheduling, troubleshooting, and tests |

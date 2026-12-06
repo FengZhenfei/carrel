@@ -10,7 +10,7 @@ Carrel 是一个面向 AI 智能体的自托管知识库，自动完成文档解
 
 你可以用它管理持续更新的产品资料、研究文献、合同、会议纪要等文档。Web 控制台用于管理知识库、模型和处理任务；配套的 [检索 Skill](skills/carrel-search/SKILL.md) 可供 Claude Code、Codex 等智能体接入。
 
-**[0.4.1 通用检索复测与代码库能力专项测评](docs/evaluations/retrieval-0.4.1.zh-CN.md)** · [0.4.0 完整能力测评](docs/evaluations/capability-evaluations-0.4.0.zh-CN.md)
+**[0.5.0 检索与代码问答复测](docs/evaluations/retrieval-0.5.0.zh-CN.md)** · [0.4.1 检索测评](docs/evaluations/retrieval-0.4.1.zh-CN.md) · [0.4.0 完整能力测评](docs/evaluations/capability-evaluations-0.4.0.zh-CN.md)
 
 [核心功能](#核心功能) · [能力测评](#知识库能力测评) · [设计思路](#设计思路) · [快速开始](#快速开始) · [接入智能体](#接入智能体) · [文档](#文档)
 
@@ -27,7 +27,7 @@ Carrel 0.5.0 支持先试建候选图谱，指定版本验证检索效果，再�
 
 ## 知识库能力测评
 
-0.4.1 沿用 275 道文字检索题，证据 Hit@5 为 **93.45%**，MRR@10 为 **0.8141**。另测 24 道代码题，Haiku 仅看首轮检索答全了 **13 道**，允许 Skill 补查后答全了 **23 道**。[0.4.1 测评报告](docs/evaluations/retrieval-0.4.1.zh-CN.md)
+0.5.0 在 99 道原题的 **77 道**可比原文题中，有 **75 道**在前五条就找到了原文。275 道文字检索题的原文 Hit@5 为 **92.73%**，整份响应的原文证据组覆盖率为 **92.82%**。24 道代码题中，Haiku 只看首轮答全 **13 道**，允许 Skill 补查后答全 **20 道**。[0.5.0 测评与历史对照](docs/evaluations/retrieval-0.5.0.zh-CN.md)
 
 0.4.0 的完整测评另覆盖图谱重建稳定性、时序、冲突与本体治理。[0.4.0 完整技术报告](docs/evaluations/capability-evaluations-0.4.0.zh-CN.md)
 
@@ -123,6 +123,7 @@ curl -sS http://127.0.0.1:9810/search \
 | [配置说明](docs/configuration.zh-CN.md) | 模型接口、资料目录、单库设置与访问控制 |
 | [架构说明](docs/architecture.zh-CN.md) | 解析、建图、检索流程与代码结构 |
 | [检索与 API](docs/retrieval.zh-CN.md) | 智能体接入、接口、证据状态与评测 |
+| [检索与代码问答复测（0.5.0）](docs/evaluations/retrieval-0.5.0.zh-CN.md) | 三套历史原题对照、证据评分勘误与失分原因 |
 | [通用检索复测与代码库能力专项（0.4.1）](docs/evaluations/retrieval-0.4.1.zh-CN.md) | 文档检索、图片定位、Skill 补查与跨文件代码分析 |
 | [知识库能力测评（0.4.0）](docs/evaluations/capability-evaluations-0.4.0.zh-CN.md) | 完整技术报告：检索、回答、时序、冲突、本体、重建稳定性、耗时与 token 用量 |
 | [运维与开发](docs/operations.zh-CN.md) | 控制台、命令行、定时任务、排障和测试 |

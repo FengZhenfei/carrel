@@ -25,6 +25,8 @@ The replay used the original 275 text queries, five knowledge bases and 454 evid
 | Evidence-group coverage in returned context | 92.13% | 94.33% |
 | Returned-context coverage on cross-document questions (38) | 68.73% | 76.75% |
 
+A later audit of the saved 0.4.1 responses raised full-response evidence coverage from 94.33% to 94.70%. The table above records the original result. [Scoring correction and 0.5.0 comparison](retrieval-0.5.0.md)
+
 The number of queries with an annotated passage in the first five hits rose from **254 to 257**. Paired 95% bootstrap intervals were −0.73 to +2.91 percentage points for the Hit@5 difference and −0.0026 to +0.0364 for MRR@10. A separate 0.4.0 variant retaining visual retrieval with text-only reranking achieved an MRR@10 of 0.8182.
 
 Within the same 0.4.1 responses, direct hits and adjacent passages supplied all required evidence for **16 of 38** cross-document questions. Including verified passages from the graph raised that count to **23**. Median text-query latency including graph readback was 2.87 s, with a p95 of 4.09 s.
