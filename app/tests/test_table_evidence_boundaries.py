@@ -132,6 +132,28 @@ def test_visible_glyph_mapped_to_space_cannot_contaminate_ocr_or_other_lines(tmp
     assert "Al ha" not in block.text
 
 
+def test_unmapped_cids_do_not_supplement_the_ocr_table(tmp_path):
+    pdf = pytest.importorskip("pymupdf")
+    path = tmp_path / "mixed-fonts.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=200)
+        face = page.insert_font(fontname="unmapped", fontbuffer=pdf.Font("helv").buffer)
+        page.insert_text((30, 60), "Alpha 17 V", fontname="unmapped")
+        page.insert_text((30, 100), "Beta 9 V", fontname="helv")
+        doc.xref_set_key(face, "ToUnicode", "null")
+        doc.save(path)
+    with pdf.open(path) as doc:
+        broken = doc[0].get_text().splitlines()[0]
+        assert broken and broken != "Alpha 17 V" and "\ufffd" not in broken
+    block = table(tmp_path, [["Item", "Value"], ["Alpha", "17 V"], ["Beta", ""]])
+    block.metadata.clear()
+    pe.add_pdf_region_evidence([block], path, tmp_path)
+    assert block.metadata["pdf_native_lines_omitted"] == 1
+    assert block.metadata["table_source_text"] == "Beta 9 V"
+    tr.review_pdf_tables([block], base_url="fixture", api_key="", model_id="fixture", cache_dir=tmp_path)
+    assert "17 V" in block.text and "Beta 9 V" in block.text and broken not in block.text
+
+
 def test_a_font_program_the_library_cannot_open_leaves_the_other_fonts_checked(tmp_path):
     # Next to the font whose map is broken, a second embedded font whose program is cut short: the library cannot
     # open it (PyMuPDF 1.24 and later raise FzErrorLibrary, no RuntimeError). That font is left alone like a font

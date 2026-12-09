@@ -193,7 +193,10 @@ def _native_region(page, rect, bad_glyphs):
     """Keep intact native lines; a damaged line cannot supply independent facts."""
     import pymupdf
     lines, omitted = [], 0
-    for block in page.get_text("dict", clip=rect).get("blocks", []):
+    # Without a Unicode mapping MuPDF can return the font's numeric character ID as
+    # text. Ask for the replacement character so the existing damaged-line check sees it.
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for block in page.get_text("dict", clip=rect, flags=flags).get("blocks", []):
         for line in block.get("lines", []):
             box = pymupdf.Rect(line["bbox"])
             if (any(point in box for point in bad_glyphs) or
@@ -205,7 +208,8 @@ def _native_region(page, rect, bad_glyphs):
     spans.sort(key=lambda s: (s["bbox"][1], s["bbox"][0]))
     native = ("\n".join("".join(s.get("text", "") for s in line.get("spans", []))
                          for line in sorted(lines, key=lambda x: (x["bbox"][1], x["bbox"][0])))
-              if omitted else page.get_text("text", clip=rect, sort=True)).strip()
+              if omitted else page.get_text("text", clip=rect, sort=True,
+                  flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE)).strip()
     return native, spans, omitted
 
 
