@@ -5,6 +5,8 @@ and a fact reply whose JSON is cut off is never cached, even when the provider c
 publish or to be hit on every rerun."""
 from __future__ import annotations
 
+import json
+
 from kb_pipeline.graph import facts as facts_mod
 from kb_pipeline.graph.facts import FACTS_MAX_TOKENS, FactExtractor, facts_response_complete, facts_response_ok
 from kb_pipeline.graph.llm import ChatClient, LLMCache
@@ -12,6 +14,44 @@ from kb_pipeline.graph.llm import ChatClient, LLMCache
 from test_graph_unit_failures import SPEC, build_env, counting, facts_json, facts_transport, live_version, unit
 
 EMPTY = '{"facts": []}'
+
+
+def test_fact_recovery_preserves_escaped_backslashes():
+    for value in (r"A\To", r"A\\path", r'A\"part', r"A\_B", "a\nb", "trailing\\"):
+        row = {"subject": value, "value": "10"}
+        prefix = '{"facts": [' + json.dumps(row)
+        cut = facts_mod.parse_facts_response(prefix + ', {"sub')
+        assert cut == {"facts": [row], "malformed": 0, "truncated": True}
+        # A separate invalid escape must not change the correctly escaped field.
+        mixed = facts_mod.parse_facts_response(prefix + r', {"value": "a\|b"}]}')
+        assert mixed["facts"] == [row, {"value": r"a\|b"}]
+
+
+def test_unparseable_length_cut_uses_doubled_budget_without_format_retry(tmp_path):
+    calls = []
+
+    def chat(spec, messages, max_tokens=None, meta=None, **_):
+        calls.append((max_tokens, len(messages)))
+        cut = max_tokens == FACTS_MAX_TOKENS
+        meta.update(truncated=cut, finish_reason="length" if cut else "stop")
+        return '{"facts": [{"subject": "a\\u00' if cut else facts_json("Example")
+
+    cache = LLMCache(tmp_path / "cache.sqlite")
+    client = ChatClient(SPEC, chat=chat, cache=cache)
+    result = FactExtractor(client).extract(unit())
+    assert calls == [(FACTS_MAX_TOKENS, 1), (FACTS_MAX_TOKENS * 2, 1)]
+    assert cache.count() == 1 and client.stats["malformed"] == 0
+    assert len(result.facts) == 1 and result.stats["partial"] == 0
+
+
+def test_unrecoverable_length_cuts_cannot_publish_empty_facts(tmp_path):
+    def chat(spec, messages, meta=None, **_):
+        meta.update(truncated=True, finish_reason="length")
+        return '{"facts": [{"subject": "a\\u00'
+
+    cache = LLMCache(tmp_path / "cache.sqlite")
+    result = FactExtractor(ChatClient(SPEC, chat=chat, cache=cache)).extract(unit(text="short", tokens=2))
+    assert result.stats["partial"] == 1 and cache.count() == 0
 
 
 def test_a_closed_reply_the_provider_cut_off_is_not_a_unit_without_facts(tmp_path, monkeypatch):

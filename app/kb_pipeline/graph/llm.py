@@ -524,6 +524,7 @@ class ChatClient:
         correction: str | None = None,
         meta: dict[str, Any] | None = None,
         complete: Callable[[str], bool] | None = None,
+        return_truncated: bool = False,
     ) -> str:
         """validate: the caller's check of the content format (e.g. "parses as facts JSON"). A response that fails it
         is not cached and is requested once more with a correction hint; if it still fails, LLMMalformedResponse
@@ -593,6 +594,10 @@ class ChatClient:
                 self.stats["consecutive_failures"] = 0
                 self.stats["prompt_tokens"] += _token_count("\n".join(str(m.get("content") or "") for m in (nudged or messages)))
                 self.stats["completion_tokens"] += _token_count(content)
+            # Let callers that retry with a larger budget handle even an unparseable
+            # prefix. Never cache it or send it back for a same-budget format retry.
+            if return_truncated and meta is not None and call_meta.get("truncated"):
+                return content
             if validate is not None and not validate(content):
                 last = LLMMalformedResponse(f"{self.spec.name}: the response is not in the requested format: {content[:160]!r}")
                 if attempt >= min(self.attempts, _MALFORMED_ATTEMPTS):

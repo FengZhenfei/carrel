@@ -307,7 +307,9 @@ def _complete_json_prefix(raw: str) -> str | None:
         return _complete_json_prefix(tail[: cut + 1])
 
 
-_BAD_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrtu])')     # a backslash not followed by a JSON escape character: \| \_ \% (markdown / SQL spellings)
+# Consume an escaped backslash as a pair before looking for stray escapes
+# such as \|. Both matches become two backslashes, leaving valid pairs intact.
+_BACKSLASH_RE = re.compile(r'\\\\|\\(?=[^"\\/bfnrtu])')
 
 
 def _strip_trailing_commas(text: str) -> str:
@@ -354,7 +356,7 @@ def _lenient_json(text: str) -> Any:
         return json.loads(text, strict=False)
     except ValueError:
         pass
-    fixed = _BAD_ESCAPE_RE.sub(r"\\\\", text)
+    fixed = _BACKSLASH_RE.sub(r"\\\\", text)
     try:
         return json.loads(fixed, strict=False)
     except ValueError:
@@ -379,7 +381,7 @@ def parse_facts_response(text: str) -> dict[str, Any]:
             data = None
     truncated = False
     if data is None:
-        tail = _BAD_ESCAPE_RE.sub(r"\\\\", body[start:])
+        tail = _BACKSLASH_RE.sub(r"\\\\", body[start:])
         fixed = _complete_json_prefix(tail)
         if fixed is None:
             return {"facts": [], "malformed": 1, "truncated": False}
@@ -916,7 +918,7 @@ class FactExtractor:
         meta: dict[str, Any] = {}
         response = self.client.chat([{"role": "user", "content": prompt}], max_tokens=max_tokens,
                                     validate=facts_response_ok, complete=facts_response_complete,
-                                    correction=FACTS_FORMAT_CORRECTION, meta=meta)
+                                    correction=FACTS_FORMAT_CORRECTION, meta=meta, return_truncated=True)
         parsed = parse_facts_response(response)
         if meta.get("truncated"):
             parsed["truncated"] = True
