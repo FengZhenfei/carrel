@@ -1326,6 +1326,25 @@ class ServiceFixRegressionTests(_CodexFinalTestsSupport, unittest.TestCase):
                     mock.patch.object(service, "_graph_artifacts_exist", return_value=False):
                 by_dir = {kb["dir"]: kb for kb in service.overview()["kbs"]}
 
+                # The folder may disappear after the user closes a KB. The reason and
+                # retention policy stay the same, but reopening is no longer possible.
+                (mirror / "控制台注销").rmdir()
+                missing = next(k for k in service.overview()["kbs"] if k["dir"] == "控制台注销")
+                self.assertFalse(missing["directory_available"])
+                self.assertEqual(missing["inactive_reason"], "unenrolled")
+                self.assertIsNotNone(missing["gc_in_seconds"])
+                with mock.patch.object(service, "kick_scan") as scan, mock.patch.object(service, "kick_worker") as worker:
+                    with self.assertRaisesRegex(ValueError, "does not exist"):
+                        service.enroll("目录没了")
+                    scan.assert_not_called()
+                    worker.assert_not_called()
+                (mirror / "目录没了").mkdir()
+                restored = next(k for k in service.overview()["kbs"] if k["dir"] == "目录没了")
+                self.assertEqual(restored["state"], "inactive")
+                self.assertTrue(restored["directory_available"])
+                self.assertTrue(restored["gc_exempt"])
+                self.assertIsNone(restored["gc_in_seconds"])
+
             # The directory is back -> kb_sources_gc's exemption holds, never hard-deleted: no day count
             back = by_dir["目录还在"]
             self.assertEqual(back["state"], "inactive")
@@ -1336,12 +1355,14 @@ class ServiceFixRegressionTests(_CodexFinalTestsSupport, unittest.TestCase):
             # are deleted together: a day count is required
             gone = by_dir["目录没了"]
             self.assertEqual(gone["state"], "inactive")
+            self.assertFalse(gone["directory_available"])
             self.assertFalse(gone["gc_exempt"])
             self.assertGreater(gone["gc_in_seconds"], 6 * 86400)
 
             # Unenrolling from the console gets no such exemption; the countdown runs whether or not the
             # directory exists
             unenrolled = by_dir["控制台注销"]
+            self.assertTrue(unenrolled["directory_available"])
             self.assertFalse(unenrolled["gc_exempt"])
             self.assertGreater(unenrolled["gc_in_seconds"], 6 * 86400)
 

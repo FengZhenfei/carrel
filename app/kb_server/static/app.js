@@ -297,14 +297,15 @@ function kbStateText(kb) {
   if (kb.state === "deleting") return t("正在彻底删除…");
   if (kb.state === "delete_failed") return t("删除未完成 · 下次维护时接着删");
   if (kb.state === "inactive") {
-    // Deactivated because the directory vanished, but the directory is back: GC skips it forever, so a day
-    // count would be a lie. What matters here is the remedy -- the scan does not revive it automatically,
-    // it can only be re-enabled from the console.
-    if (kb.gc_exempt) return t("已移出(目录已恢复) · 重新开启即可复原");
+    // A returned directory stops the countdown only for a KB deactivated by the scan.
+    if (kb.gc_exempt) return t("源目录已恢复");
+    const status = kb.directory_available ? t("已关闭") : t("源目录不可用");
     const days = kb.gc_in_seconds != null ? Math.ceil(kb.gc_in_seconds / 86400) : null;
-    return t("已移出") + (kb.inactive_reason === "unenrolled" ? "" : t("(目录消失)")) + (days != null ? " · " + t("{0} 天后彻底删除", days) : "");
+    if (days == null) return status;
+    if (days === 1) return status + " · " + t("保留期将在 1 天内结束");
+    return status + " · " + (days > 0 ? t("约 {0} 天后清理数据", days) : t("保留期已到，等待清理数据"));
   }
-  if (kb.state === "directory_missing") return t("目录消失,等待处理");
+  if (kb.state === "directory_missing") return t("源目录不可用");
   if (kb.state === "directory_linked") return t("目录是符号链接,已按策略拒绝读取");
   return t("未开启");
 }
@@ -652,7 +653,8 @@ async function renderConfig() {
   name.textContent = kb ? kb.dir : t("未选择知识库");
   $("#sel-id").textContent = kb && kb.kb_id ? kb.kb_id : "";   // id: used for logs and the Qdrant collection name
   renderAdoptRow(kb, draft);
-  toggle.disabled = !kb || kb.state === "directory_missing" || kb.state === "directory_linked"
+  const directoryUnavailable = kb?.state === "directory_missing" || (kb?.state === "inactive" && !kb.directory_available);
+  toggle.disabled = !kb || directoryUnavailable || kb.state === "directory_linked"
     || kb.state === "deleting" || kb.state === "delete_failed";      // a half-deleted KB cannot be switched back on as it is
   toggle.checked = !!kb && (kb.state === "active" || draft);
 
@@ -700,7 +702,9 @@ async function renderConfig() {
         ? t("正在彻底删除这个知识库,数据多的要几分钟;可以离开或刷新页面,删完这里会更新")
       : kb.state === "delete_failed"
         ? t("上次彻底删除没有完成:系统会在下次维护时接着删,也可以再点一次「删除知识库」;删完之前不能重新开启")
-        : kbStateText(kb) + (kb.state === "inactive" ? t(";重新打开开关可恢复") : "");
+        : kbStateText(kb);
+    if (directoryUnavailable) hint.textContent += " · " + t("请先将源文件夹恢复到原路径，再开启知识库");
+    else if (kb.state === "inactive") hint.textContent += " · " + t("可重新开启知识库");
     hint.style.display = "";
   }
   updateTabs(kb);
@@ -992,7 +996,7 @@ $("#sel-toggle").addEventListener("change", async ev => {
       // config needed first
       const r = await api("/enroll", { method: "POST", body: { dir: kb.dir } });
       toast(r.outcome === "reactivated"
-        ? t("「{0}」已恢复(保留期内,不重新解析)", kb.dir)
+        ? t("「{0}」已重新开启", kb.dir)
         : t("「{0}」已开启,开始解析", kb.dir));
     } else {
       const days = state.overview?.retention_days ?? 7;

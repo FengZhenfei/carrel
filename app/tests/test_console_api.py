@@ -1334,8 +1334,7 @@ class ConsoleI18nTests(unittest.TestCase):
     }
     # Shown as they are in both languages: low-level errors passed through verbatim (a missing key, an exception with
     # its type name, a malformed graph.json) and the directory checks of adopt
-    _UNTRANSLATED_MESSAGES = {"not found: 12", "12: 12", "Expecting one of 12",
-                              "directory 12 does not exist under the mirror root", "12 already lives in 12"}
+    _UNTRANSLATED_MESSAGES = {"not found: 12", "12: 12", "Expecting one of 12", "12 already lives in 12"}
 
     @classmethod
     def _message_sample(cls, node) -> str | None:

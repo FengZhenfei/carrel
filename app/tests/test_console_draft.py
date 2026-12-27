@@ -67,7 +67,7 @@ function definition(name) {
   assert.ok(start >= 0, name);
   return source.slice(start, source.indexOf('\n}', start) + 2);
 }
-const definitions = ['renderConfig', 'parseFormValues', 'requireInt', 'collectParseConfig',
+const definitions = ['renderConfig', 'kbStateText', 'parseFormValues', 'requireInt', 'collectParseConfig',
   'collectGraphConfig', 'collectInterval', 'collectNewChunk', 'splitInterval', 'splitNewChunk',
   'rebuildProgressParts', 'vlmOptions', 'parseAction', 'graphAction', 'renderPipelineActions'].map(definition).join('\n');
 const saveStart = source.indexOf('$("#cfg-save").addEventListener');
@@ -93,7 +93,7 @@ function $(id) {
   });
   return elements.get(id);
 }
-const selectedEntry = () => selected, t = s => s, kbDot = () => '', kbStateText = () => '';
+const selectedEntry = () => selected, kbDot = () => '';
 const esc = s => s;
 const renderAdoptRow = () => {}, updateTabs = () => {}, syncTuneButton = () => {};
 const setSampleCount = () => {}, setChunkHint = () => {}, setOverlapHint = () => {};
@@ -238,9 +238,41 @@ const checks = `
     assert.equal(notices.at(-1).includes('重新开启前请检查队列状态'), Boolean(error));
     assert.equal(toggle.checked, false);
   }
+  // Polling changes directory availability even while the KB stays inactive.
+  const before = calls.length;
+  selected = {dir: 'Library E', kb_id: 'synthetic-e', state: 'directory_missing'};
+  await renderConfig();
+  assert.equal(toggle.disabled, true);
+  assert.match($('#sel-hint').textContent, /恢复到原路径/);
+  Object.assign(selected, {state:'inactive', directory_available:false, gc_exempt:false, gc_in_seconds:604800});
+  for (const reason of ['directory_missing', 'unenrolled']) {
+    selected.inactive_reason = reason;
+    await renderConfig();
+    assert.equal(toggle.disabled, true);
+    assert.equal(toggle.checked, false);
+    assert.equal($('#cfg-delete').disabled, false);
+    assert.match($('#sel-hint').textContent, /7 天.*恢复到原路径/);
+    assert.doesNotMatch($('#sel-hint').textContent, /重新打开开关|可重新开启/);
+  }
+  Object.assign(selected, {directory_available:true, dir_files:0});
+  await renderConfig();
+  assert.equal(toggle.disabled, false);
+  assert.match($('#sel-hint').textContent, /7 天.*可重新开启/);
+  Object.assign(selected, {inactive_reason:'directory_missing', gc_exempt:true, gc_in_seconds:null});
+  await renderConfig();
+  assert.equal(toggle.disabled, false);
+  assert.equal(toggle.checked, false);
+  assert.match($('#sel-hint').textContent, /源目录已恢复.*可重新开启/);
+  assert.doesNotMatch($('#sel-hint').textContent, /清理/);
+  assert.equal(calls.length, before, 'restoring the folder must not enroll automatically');
+  toggle.checked = true;
+  await toggle.change({target:toggle});
+  assert.equal(calls.at(-1).path, '/enroll');
 })()
 `;
-vm.runInNewContext(harness + definitions + '\n' + saveHandler + '\n' + toggleHandler + '\n' + checks, {assert})
+const path = require('node:path');
+const {t} = require(path.join(path.dirname(process.argv[1]), 'i18n.js'));
+vm.runInNewContext(harness + definitions + '\n' + saveHandler + '\n' + toggleHandler + '\n' + checks, {assert, t})
   .catch(error => { console.error(error); process.exitCode = 1; });
 '''
     result = subprocess.run([node, "-e", script, str(source)], capture_output=True, text=True, timeout=10)

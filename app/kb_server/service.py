@@ -533,6 +533,9 @@ def overview() -> dict[str, Any]:
                 entry["schema_task"] = schema_task_summary(con, entry["kb_id"])
             else:
                 entry["state"] = "inactive"
+                # Reopening requires a currently discoverable directory. The original
+                # deactivation reason controls retention, not today's availability.
+                entry["directory_available"] = True
                 try:
                     inactive_cfg = json.loads(row["config_json"] or "{}")
                 except Exception:
@@ -568,6 +571,7 @@ def overview() -> dict[str, Any]:
                 "inactive_reason": row["inactive_reason"] if "inactive_reason" in row.keys() else None,
             }
             if not still_active and deleting is None:
+                entry["directory_available"] = False
                 # Directory really gone + deactivated = the retention period is genuinely running, and GC will
                 # hard-delete the collection, graph and index together when it expires. This is exactly the
                 # branch the countdown used to miss: it was shown on the branch where the directory still
